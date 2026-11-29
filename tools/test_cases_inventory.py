@@ -47,8 +47,8 @@ NATIVE_SOURCE = "xeHentai/rpc.py unit contract"
 RPC_TARGET = "src/rpc/{mod,server}.rs + rss/rpc/handlers.rss"
 EXPECTED_UNIQUE_ROWS = 376
 EXPECTED_RPC_UNIQUE = 106
-EXPECTED_IMPLEMENTED = 356
-EXPECTED_DELTA = 20
+EXPECTED_IMPLEMENTED = 355
+EXPECTED_DELTA = 21
 EXPECTED_UNIMPLEMENTED = 0
 CLI_IMPLEMENTED = 30
 UPDATE_ROWS = 5
@@ -140,6 +140,9 @@ def test_speed_deltas_are_explicit_in_the_inventory():
     assert "delta.speed-window-bytes-over-time" in speed["delta"], speed
     assert "src/worker.rs" in speed["target"], speed
     assert any("cnt-second" in assertion for assertion in speed["assertions"]), speed
+    assert compat.SPEED_WINDOW_TRACE[0][0] > 0
+    assert compat.SPEED_WINDOW_TRACE[5][0] > 0
+    assert compat.SPEED_WINDOW_TRACE[4] == ["reset", 0.0, 0]
 
     monitor = rows["m4.monitor.slow-windows"]
     assert monitor["status"] == "delta", monitor
@@ -148,6 +151,38 @@ def test_speed_deltas_are_explicit_in_the_inventory():
     assert compat.NATIVE_CASE_MAP["monitor"][
         "tests::m4::monitor_sums_worker_speeds_and_clears_the_total_on_exit"
     ] == ["m4.monitor.slow-windows"]
+
+
+def test_webui_join_delta_is_explicit_in_the_inventory():
+    rows = {row["id"]: row for row in compat.load_cases()["cases"]}
+    task_list = rows["rpc.listTasks"]
+    assert task_list["status"] == "delta", task_list
+    assert task_list["delta"].startswith("delta.webui-joinable-task-tags:"), task_list
+    assert "meta.tags as []" in task_list["assertions"][0], task_list
+    assert "persisted task metadata is unchanged" in task_list["delta"], task_list
+
+
+def test_webui_task_tags_delta_only_normalizes_absent_to_empty_array():
+    oracle = {"result": [{"guid": "g", "state": 1, "meta": {}}]}
+    candidate = {"result": [{"guid": "g", "state": 1, "meta": {"tags": []}}]}
+    compat.normalize_webui_task_tags(oracle, candidate, "rpc.listTasks.default")
+    assert oracle == candidate
+
+    for case_id in ("rpc.getInfo", "rpc.listTasks.invalid"):
+        old = {"result": [{"guid": "g", "state": 1, "meta": {}}]}
+        compat.normalize_webui_task_tags(old, candidate, case_id)
+        assert old != candidate, case_id
+
+    for tags in (None, ["artist:probe"], "not-an-array"):
+        old = {"result": [{"guid": "g", "state": 1, "meta": {}}]}
+        new = {"result": [{"guid": "g", "state": 1, "meta": {"tags": tags}}]}
+        compat.normalize_webui_task_tags(old, new, "rpc.listTasks.default")
+        assert old != new, tags
+
+    old = {"result": [{"guid": "g", "state": 1, "meta": {}}]}
+    new = {"result": [{"guid": "g", "state": 20, "meta": {"tags": []}}]}
+    compat.normalize_webui_task_tags(old, new, "rpc.listTasks.default")
+    assert old != new, "a status difference must remain observable"
 
 
 def test_glype_help_text_delta_is_explicit_in_the_inventory():
@@ -418,6 +453,8 @@ def test_config_native_filters_are_exact_for_mapped_integration_cases():
 TESTS = [
     test_current_catalog_ids_are_unique_and_strict,
     test_speed_deltas_are_explicit_in_the_inventory,
+    test_webui_join_delta_is_explicit_in_the_inventory,
+    test_webui_task_tags_delta_only_normalizes_absent_to_empty_array,
     test_glype_help_text_delta_is_explicit_in_the_inventory,
     test_six_merged_ids_keep_both_original_legs,
     test_cli_rows_are_implemented_and_update_rows_are_promoted,

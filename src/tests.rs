@@ -8443,6 +8443,26 @@ mod m4 {
     }
 
     #[test]
+    fn speed_checker_reports_short_streams_before_one_second() {
+        let clock = Arc::new(StepClock::new(0.0, 0.0));
+        let mut checker = SpeedChecker::new(5, clock.clone());
+        clock.set_now(1.0);
+        checker.check(4096);
+        clock.set_now(1.4);
+        assert_eq!(
+            checker.calc(false),
+            4096.0,
+            "use a full second for early samples"
+        );
+        checker.check(4096);
+        clock.set_now(1.9);
+        assert_eq!(checker.calc(false), 8192.0);
+        clock.set_now(7.0);
+        assert_eq!(checker.calc(false), 0.0, "idle speed must expire");
+        assert_eq!(checker.calc(true), 0.0);
+    }
+
+    #[test]
     fn speed_checker_expires_samples_after_an_idle_window() {
         const MIB: usize = 1024 * 1024;
         let clock = Arc::new(StepClock::new(0.0, 0.0));

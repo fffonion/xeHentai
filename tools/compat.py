@@ -4382,17 +4382,17 @@ def monitor_scenarios():
 
 
 SPEED_WINDOW_TRACE = [
-    [0.0, 0.0, 1],
-    [0.0, 0.0, 2],
+    [1024.0, 0.0, 1],
+    [2048.0, 0.0, 2],
     [2730.666667, 0.0, 3],
     [1462.857143, 0.0, 4],
     ["reset", 0.0, 0],
-    [0.0, 0.0, 1],
+    [4096.0, 0.0, 1],
     [2048.0, 0.0, 2],
     [1280.0, 0.0, 3],
     [409.6, 409.6, 3],
     ["reset", 0.0, 0],
-    [0.0, 0.0, 1],
+    [1024.0, 0.0, 1],
 ]
 
 MONITOR_CASES = [
@@ -8593,6 +8593,36 @@ def _rpc_normalize_body(value, guid_hint=None):
     return value
 
 
+RPC_WEBUI_TAG_CASES = frozenset({
+    "rpc.listTasks.default",
+    "rpc.listTasks.positional",
+    "rpc.listTasks.keyword",
+    "rpc.listTasks.negation",
+})
+
+
+def normalize_webui_task_tags(oracle, candidate, case_id):
+    """Account only for the public empty-tags projection the live UI needs."""
+    if case_id not in RPC_WEBUI_TAG_CASES:
+        return
+    old_rows = oracle.get("result")
+    new_rows = candidate.get("result")
+    if not isinstance(old_rows, list) or not isinstance(new_rows, list):
+        return
+    if len(old_rows) != len(new_rows):
+        return
+    for old, new in zip(old_rows, new_rows):
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            continue
+        if old.get("guid") != new.get("guid"):
+            continue
+        old_meta = old.get("meta")
+        new_meta = new.get("meta")
+        if (isinstance(old_meta, dict) and isinstance(new_meta, dict)
+                and "tags" not in old_meta and new_meta.get("tags") == []):
+            old_meta["tags"] = []
+
+
 def compare_rpc(cases, oracle, candidate):
     diffs = []
     for group in ("open", "auth"):
@@ -8768,6 +8798,7 @@ def _compare_rpc_group(cases, oracle, candidate):
             old_norm["result"]["version"] = "<version>"
         if isinstance(new_norm.get("result"), dict) and "version" in new_norm["result"]:
             new_norm["result"]["version"] = "<version>"
+        normalize_webui_task_tags(old_norm, new_norm, case_id)
         if old_norm != new_norm:
             # Exec-error messages are version-worded on the oracle side and
             # designed on the candidate side: codes must match exactly, and

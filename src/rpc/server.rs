@@ -2690,6 +2690,45 @@ mod tests {
     }
 
     #[test]
+    fn list_tasks_keeps_tags_joinable_before_metadata_arrives() {
+        let mut app = test_app();
+        let mut rpc = dispatcher();
+        let (status, added) =
+            add_task_with_url(&mut app, &mut rpc, "http://e-hentai.org/g/123/abcdef0123/");
+        assert_eq!(status, 200);
+        let guid = added["result"].as_str().expect("guid");
+        assert!(app.task(guid).unwrap().meta.get("tags").is_none());
+
+        let (status, before) = call(
+            &mut app,
+            &mut rpc,
+            "xeH.listTasks",
+            vec![Value::String("!finished".to_string())],
+            JsonMap::new(),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(before["result"][0]["meta"]["tags"], serde_json::json!([]));
+        assert!(app.task(guid).unwrap().meta.get("tags").is_none());
+
+        app.task_mut(guid)
+            .unwrap()
+            .meta
+            .insert("tags".into(), serde_json::json!(["artist:sample"]));
+        let (status, after) = call(
+            &mut app,
+            &mut rpc,
+            "xeH.listTasks",
+            vec![Value::String("!finished".to_string())],
+            JsonMap::new(),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(
+            after["result"][0]["meta"]["tags"],
+            serde_json::json!(["artist:sample"])
+        );
+    }
+
+    #[test]
     fn get_image_reports_missing_tasks_and_bad_ranges() {
         let mut app = test_app();
         let mut rpc = dispatcher();

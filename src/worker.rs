@@ -369,7 +369,7 @@ impl SpeedChecker {
         }
         let elapsed = now - started_at;
         let window = self.window_seconds();
-        if (full && elapsed < window) || (!full && elapsed < 1.0) {
+        if full && elapsed < window {
             return 0.0;
         }
         let cutoff_bucket = Self::bucket_index(now - window);
@@ -382,7 +382,7 @@ impl SpeedChecker {
         if bytes <= 0 {
             return 0.0;
         }
-        bytes as f64 / elapsed.min(window)
+        bytes as f64 / elapsed.min(window).max(1.0)
     }
 
     pub fn reset(&mut self) {

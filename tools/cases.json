@@ -1685,10 +1685,10 @@
       "suite": "rpc",
       "inputs": [],
       "assertions": [
-        "success, error, missing param, token and HTTP behaviour compared"
+        "Existing listTasks wire behaviour remains compatible; tasks without scanned metadata expose meta.tags as [] in the public view so the deployed WebUI can merge later tags without a join exception."
       ],
-      "status": "implemented",
-      "delta": null
+      "status": "delta",
+      "delta": "delta.webui-joinable-task-tags: only absent meta.tags is projected as [] in listTasks; persisted task metadata is unchanged."
     },
     {
       "id": "rpc.getImage",
@@ -3017,9 +3017,9 @@
       "suite": "monitor",
       "inputs": [],
       "assertions": [
-        "The rolling cnt-second rate is bytes observed in the window divided by its duration; old samples expire without new chunks."
+        "The rolling cnt-second rate uses recent bytes over time, reports short active streams with a one-second minimum denominator, and expires idle samples."
       ],
-      "delta": "delta.speed-window-bytes-over-time: replaces worker.py:141-171 arithmetic-mean interval rates."
+      "delta": "delta.speed-window-bytes-over-time: replaces worker.py:141-171 arithmetic-mean interval rates and removes the initial one-second zero-rate gate."
     },
     {
       "id": "delta.sleep-cancellation",

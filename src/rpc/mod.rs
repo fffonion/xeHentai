@@ -1280,7 +1280,14 @@ fn list_tasks_view(
             Ok(full) => full,
             Err(error) => return ExecOutcome::exec_error(error.to_string()),
         };
-        let object = full.as_object().cloned().unwrap_or_default();
+        let mut object = full.as_object().cloned().unwrap_or_default();
+        // The deployed WebUI calls previous.meta.tags.join() when later
+        // metadata arrives. New tasks have no tags yet, so keep the public
+        // projection joinable without mutating the stored task.
+        if let Some(meta) = object.get_mut("meta").and_then(Value::as_object_mut) {
+            meta.entry("tags")
+                .or_insert_with(|| Value::Array(Vec::new()));
+        }
         let mut entry = JsonMap::new();
         for name in &kept {
             if let Some(value) = object.get(name) {
