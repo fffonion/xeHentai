@@ -1,258 +1,212 @@
-# xeHentai (Rust / RustScript rewrite)
+﻿# E-Hentai Dōjinshi Downloader
 
-This repository is the Rust + RustScript rewrite of
-[fffonion/xeHentai](https://github.com/fffonion/xeHentai). The Python release
-remains the behavioural reference.
+[![Build Status](https://github.com/fffonion/xeHentai/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/fffonion/xeHentai/actions/workflows/ci.yml)
 
-The application is a single executable. It downloads galleries, keeps a
-session and history, serves the original JSON-RPC API and WebUI, and
-checks/installs application updates. Page matching, RPC handler decisions and
-update decisions are written in RustScript under `rss/`; native networking,
-configuration, filesystem and process operations live in Rust under `src/`.
+[简体中文](README.chs.md) [繁體中文](README.cht.md)
 
-## What it does
+[xeHentai WebUI](https://github.com/fffonion/xeHentai-webui)
 
-- **Configuration.** Reads `config.rss` from the working directory. If it does
-  not exist, a legacy `config.py` in the same directory is imported **once**
-  with a regex-based reader (no Python execution, no AST) and `config.rss` is
-  written atomically. After `config.rss` exists, `config.py` is never read
-  again. The import subset is `key = value` assignments with integers,
-  `True`/`False`, quoted strings and flat arrays (plus
-  `download_range = [[start, end], ...]`); unsupported lines are rejected with
-  a line number.
-- **CLI and lifecycle.** All reference flags are available, including
-  `--username`, `--key`, `--cookie`, `--dir`, `--proxy`, `--archive`,
-  `--download-range`, `--thread`, `--timeout`, `--force`, `--auto-update`,
-  `--logpath`, `--verbose`, `--daemon`, the `--rpc-*` options and `--version`/
-  `--help`. A run owns its download tasks, session writer, RPC server and log,
-  and retires them together on SIGINT/SIGTERM. `--daemon` forks on Unix; on
-  platforms without a daemon implementation the option is reported as
-  unsupported and the process exits normally.
-- **RPC and WebUI.** With `rpc_port` configured (or `--rpc-port`), the server
-  exposes the 13 original JSON-RPC methods at `/jsonrpc`, the original WebUI at
-  `/ui/`, and signed `/img/` and `/zip/` gallery routes. Thumbnails are
-  generated natively. `/ui/` and `/static/` are not read from local files:
-  each request is proxied to the fixed public origin
-  (`http://xehentai.yooooo.us`), and the answers are kept in a local
-  `webui.gz` cache with the original one-hour TTL and `If-Modified-Since`
-  revalidation. If the origin is unreachable and the cache has no usable
-  entry, the original invalid-request JSON is returned. This repository does
-  not track the built WebUI, and a release package does not ship it. With
-  `rpc_secret` set, clients pass `token:<secret>` as the first positional
-  parameter, exactly like the Python reference. `--rpc-open-browser` opens the
-  WebUI after the listener is ready.
-- **RSS business logic.** `rss/rpc/handlers.rss` selects handlers and
-  config/task/session/login effects, `rss/filters/match.rss` holds the page
-  filters, and `rss/updater/{github.rss,updater.rss}` hold the update
-  check/download decisions. The native layer supplies the system primitives.
-- **Updates.** `--auto-update` accepts `check`, `download` (the default) or
-  `off`. An explicit `off` suppresses the updater entirely; this is the mode to
-  use for offline or unattended runs.
-- **What an update may replace.** Only the four RSS scripts this host consumes
-  (`rss/filters/match.rss`, `rss/rpc/handlers.rss`, `rss/updater/github.rss`,
-  `rss/updater/updater.rss`). The signed v2 descriptor must list exactly those
-  four install-relative paths; an executable, native library, UI asset, locale,
-  configuration, session or log entry is rejected, and so is an incomplete list.
-  The host executable never changes and no helper, preflight or replacement
-  process is started.
-- **When it lands.** A `download` publishes one pending envelope and the running
-  App, tasks and scripts stay on the version that started. The next ordinary
-  start validates the envelope, materializes the candidate into private
-  staging, compiles and binds all four scripts through their existing module
-  entry points in the same process, and only then replaces the four files. A
-  preparation failure discards the candidate and keeps the old scripts and the
-  user session. A real I/O failure after the first replacement is reported and
-  stops that start before the business App; there is no rollback, backup or
-  journal. Signing is fail-closed: this repository ships no production
-  verification key, so downloaded packages are rejected until the release stage
-  binds it.
-- **Where packages come from.** Commit metadata is requested from the API origin
-  only. A same-repository GitHub Release asset redirects from the package origin
-  to `https://release-assets.githubusercontent.com`, which the source binding
-  authorizes as the one CDN origin — only as a redirect target of a package
-  request, never for commit metadata, never as an initial URL, and every hop
-  still checks the complete scheme/host/port tuple and the real public address.
+## TL;DR
 
-## Running
+Release packages for Linux, macOS and Windows can be downloaded from
+[here](https://github.com/fffonion/xeHentai/releases).
+
+Or run directly from source code:
 
 ```shell
-# from a directory containing config.rss (or config.py for one-time import)
-./xeHentai --auto-update off
-./xeHentai --auto-update off --rpc-port 8010 --rpc-secret "$RPC_SECRET"
-./xeHentai --daemon --auto-update check
-```
-
-Runtime RSS scripts and locale strings are embedded in the executable. Runtime
-resource lookup prefers an `rss/` tree beside the executable and otherwise
-uses the current working directory. Existing RSS files there override embedded
-defaults; missing files fall back to the embedded copies. The release package
-starts from its own directory without relying on the build tree.
-
-## Distribution package
-
-`tools/package_dist.py` assembles a self-contained release package around an
-**already built** executable. It is standard-library Python and does not run
-Cargo, sign, or publish anything. Unix targets get `tar.gz`; Windows gets
-`zip`:
-
-```shell
+git clone https://github.com/fffonion/xeHentai.git
+cd xeHentai
 cargo build --release
-python3 tools/package_dist.py \
-  --binary target/release/xeHentai \
-  --output /path/to/xehentai-linux-x86_64
-python3 tools/package_dist.py \
-  --binary target/release/xeHentai.exe \
-  --output /path/to/xehentai-windows-x86_64 \
-  --format zip
+./target/release/xeHentai
 ```
 
-The output directory must not exist; the packager creates it exclusively and
-also writes the matching archive next to it. A failure removes the partial
-output instead of leaving a mixed tree. The package contains:
+The program is running in non-interactive mode by default. To run interactively, use `xeHentai -i`.
+
+## For pros
+
+### Configuration file
+
+The configuration file is `config.rss` in the working directory. Release packages ship it; if you build from source, copy `config.example.rss` to `config.rss` first. A `config.py` left over from a 2.x installation is imported once when `config.rss` does not exist, and `config.rss` is written from it; after that only `config.rss` is read.
+
+The priority of configuration is: Interactive inputs > Command line options > User config.rss.
+
+Configuration keys：
+
+ - **daemon** Set to run in default mode, can only use on posix-compatible systems. Refer to [Running Modes](#running-modes). Default to `False`.
+ - **dir** Download directory. Default to current directory.
+ - **download_ori** Set to download original images or not. Default to `False`.
+ - **jpn_title** Set to select Japanese title or not. If set to `False`, English or Romaji title will be used. Default to `True`.
+ - **rename_ori** Set to rename images to their orginal names. If set to `False`, image will be named in sequence numbers. Default to `False`.
+ - **make_archive** Set to make a ZIP archive after download and delete downloaded directory. Default to `False`.
+
+ - **proxy** Proxy list. Refer to [Proxies](#proxies).
+ - **proxy_image** Set to use proxy both on downloading images and scanning webpages. Default to `True`.
+ - **proxy_image_only** Set to use proxy only on downloading images. Default to `False`.
+ - **rpc_interface** RPC server binding IP. Refer to [JSON-RPC](#json-rpc). Default to `localhost`.
+ - **rpc_port** RPC server binding port. Default to `none` (not serving).
+ - **rpc_secret** RPC secret key. Default to `None`.
+ - **rpc_open_browser** automatically open browser after RPC server starts. Default to `True`.
+ - **delete_task_files** Set to delete downloaded files when deleting a task. Default to `False`.
+ - **download_range** Set image download range. Refer to [Download range](#download-range). Default to download all images.
+ - **scan_thread_cnt** Thread count for scanning webpages. Default to `1`.
+ - **download_thread_cnt** Thread count for downloading images. Default to `5`.
+ - **download_timeout** Timeout of download images. Default to `10`s.
+ - **low_speed_threshold** Retry download if speed is lower than specified value. Default to `10` KB/s.
+ - **ignored_errors** Set the error codes to ignore and continue downloading. Default to *empty*. Error codes can be obtained from [const.rs](src/const.rs).
+ - **auto_update** turn on auto update of program `check` for check only and `download` for download; `off` to turn off. Default to `download`.
+ - **update_beta_channel** set to true to update to dev branch
+ - **log_path** Set log file path. Default to `eh.log`.
+ - **log_verbose** Set log level with integer from 1 to 3. Bigger value means more verbose output. Default to `2`.
+ - **save_tasks** Set to save uncompleted tasks in `h.json`. Default to `False`.
+ 
+
+### Command line options
+```
+Usage: xeHentai [-u USERNAME] [-k KEY] [-c COOKIE] [-i] [--daemon] [-d DIR] [-o]
+           [-j BOOL] [-r BOOL] [-p PROXY] [--proxy-image | --proxy-image-only]
+           [--rpc-interface ADDR] [--rpc-port PORT] [--rpc-secret ...]
+           [--rpc-open-browser BOOL] [--delete-task-files BOOL] [-a BOOL]
+           [--download-range a-b,c-d,e] [-t N] [--timeout N]
+           [--low-speed-threshold N] [-f] [--auto-update {check,download,off}]
+           [--update-beta-channel BOOL] [-l /path/to/eh.log] [-v] [-h]
+           [--version]
+           [url [url ...]]
+
+xeHentai Downloader NG
+
+positional arguments:
+  url                   gallery url(s) to download
+
+optional arguments:
+  -u USERNAME, --username USERNAME
+                        username
+  -k KEY, --key KEY     password
+  -c COOKIE, --cookie COOKIE
+                        cookie string, will be overriden if given -u and -k
+  -i, --interactive     interactive mode, will be ignored in daemon mode
+                        (default: False)
+  --daemon              daemon mode, can't use with -i (default: False)
+  -d DIR, --dir DIR     set download directory (current:
+                        /Users/fffonion/Dev/Python/xeHentai)
+  -o, --download-ori    download original images, needs to login (current:
+                        True)
+  -j BOOL, --jpn-title BOOL
+                        use Japanese title, use English/Romaji title if turned
+                        off (default: True)
+  -r BOOL, --rename-ori BOOL
+                        rename gallery image to original name, use sequence
+                        name if turned off (default: False)
+  -p PROXY, --proxy PROXY
+                        set download proxies, can be used multiple times,
+                        currenlty supported: socks5/4a, http(s).
+                        Proxies are only used on webpages by default (current:
+                        ['socks5h://127.0.0.1:16963'])
+  --proxy-image         use proxies on images and webpages (default: True)
+  --proxy-image-only    only use proxies on images, not webpages (current:
+                        False)
+  --rpc-interface ADDR  bind jsonrpc server to this address (current:
+                        localhost)
+  --rpc-port PORT       bind jsonrpc server to this port (default: 8010)
+  --rpc-secret ...      jsonrpc secret string (default: None)
+  --rpc-open-browser BOOL
+                        automatically open browser after RPC server starts
+                        (default: True)
+  --delete-task-files BOOL
+                        delete downloaded files when deleting a task (default:
+                        True)
+  -a BOOL, --archive BOOL
+                        make an archive (.zip) after download and delete
+                        directory (default: False)
+  --download-range a-b,c-d,e
+                        specify ranges of images to be downloaded, in format
+                        start-end, or single index, use comma to concat
+                        multiple ranges, e.g.: 5-10,15,20-25, default to
+                        download all images
+  -t N, --thread N      download threads count (default: 5)
+  --timeout N           set image download timeout (default: 10s)
+  --low-speed-threshold N
+                        retry download if speed is lower than specified value
+                        (default: 10 KB/s)
+  -f, --force           download regardless of quota exceeded warning
+                        (default: False)
+  --auto-update {check,download,off}
+                        check or download update automatically
+                        (default: download)
+  --update-beta-channel BOOL
+                        check update upon beta channel
+                        (default: True)
+  -l /path/to/eh.log, --logpath /path/to/eh.log
+                        define log path (default: eh.log)
+  -v, --verbose         show more detailed log (default: 3)
+  -h, --help            show this help message and exit
+  --version             show program's version number and exit
 
 ```
-xeHentai
-config.rss
-README.md
-LICENSE.txt
+
+If options are not defined, values from `config.rss` will be used.
+
+### JSON-RPC
+
+If `rpc_interface` and `rpc_port` are set, xeHentai will start a RPC server. The request and response follows the [JSON-RPC 2.0](http://www.jsonrpc.org/specification) standard.
+
+```
+$ curl localhost:8010/jsonrpc -d '{"jsonrpc": "2.0", "id": 1, "method":"xeH.addTask", "params":[[args],{kwargs}]}'
+{"jsonrpc": "2.0", "id": 1, "result": "36df423e"}
 ```
 
-The Windows ZIP also includes `RPC模式.bat` and `点我开始.bat`, with paths
-relative to the unpacked directory. The packaged `config.rss` comes from the
-repository's `config.example.rss`; no user configuration is copied.
-
-There is no `ui/` entry: the WebUI is proxied from its fixed upstream origin at
-run time and cached locally, so nothing about the built pack is shipped. It
-never copies a local `config.rss`, `config.py`, session files, logs, keys, `target/`,
-`.git/` or the source tree. Both `rss/**` and `locales/**` are compiled into the
-executable and are deliberately absent from the archive: an update package is
-the only thing that replaces the RSS scripts.
-
-## Build and test
-
-```shell
-cargo build
-cargo test
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-python3 tools/test_cases_inventory.py
-python3 tools/test_compat_gallery.py
-python3 tools/test_update_compat.py
-python3 tools/test_package_dist.py
-python3 tools/browser/test_verify_webui_49.py
-python3 tools/browser/test_run.py
+`rpc_secret` is a secret key to your RPC server. If it's set, client should include this value in the request. For example when `rpc_secret` is set to **hentai**: 
+```
+$ curl localhost:8010/jsonrpc -d '{"jsonrpc": "2.0", "id": 1, "method":"xeH.addTask", "params":["token:hentai",[args],{kwargs}]}'
+{"jsonrpc": "2.0", "id": 1, "result": "36df423e"}
 ```
 
-`tools/compat.py` runs the fixed Python reference in isolated roots and compares
-its real output with the Rust entry points. It is a development tool and is not
-shipped. `XEH_UPSTREAM` must point at the pinned Python reference checkout;
-`tools/test_compat_gallery.py` needs the same checkout and Pillow.
-`tools/cases.json` is the feature inventory and per-case status.
+The method filed should start with **xeH.** and must be one of the handlers in [rss/rpc/handlers.rss](rss/rpc/handlers.rss). And change the name from *lower_case_with_underscores* notation to *lowerCamelCase* notation. For example, `add_task` becomes `addTask`.
 
-## Browser verification
+Refer to [rss/rpc/handlers.rss](rss/rpc/handlers.rss) for parameters list.
 
-`tools/browser/` runs the fixed original WebUI build against the real
-`tests::browser_fixture_server` and checks the exact 49 browser checks with an
-independent verifier. The backend serves that local build, seeds fixture
-tasks through the existing comparison seam and runs no downloader task loop.
+If your browser has a Userscript plugin, you can use [xeHentaiHelper.user.js](http://dl.yooooo.us/userscripts/xeHentaiHelper.user.js) to create tasks directly on e-hentai website. Chrome user will need to install [Tampermonkey](https://chrome.google.com/webstore/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo), for firefox [Greasemonkey](https://addons.mozilla.org/en-US/firefox/addon/greasemonkey/), and ViolentMonkey for Opera and Maxthon users.
 
-Required inputs:
+**Because e-hentai has enabled https, Chrome user will needs to click on the shield icon in the far right of the address bar and click "Load anyway" or "Load unsafe scripts"**
 
-- a fresh run root inside an owned temporary directory (it must not exist);
-- the built WebUI at `ui/` inside the worktree: build
-  `fffonion/xeHentai-webui` at `4e3738ef463fef344e96df613de9a81b4cda4b4e`
-  (`npm install`, `npm run build`) and copy its `dist/` to `ui/`. The directory
-  is git-ignored, is never committed and is never packaged; CI materializes it
-  from that pinned revision before the unit tests;
-- Chromium for Playwright: pass `--exe` or set `XEH_CHROMIUM`, otherwise the
-  executable is resolved from the installed Playwright package;
-- a Python interpreter with Pillow and Playwright: pass `--python` or set
-  `XEH_PYTHON`;
-- the Cargo target from `CARGO_TARGET_DIR`, or an explicitly matching
-  `--target-dir`.
+### Running modes
 
-```shell
-python tools/browser/run.py \
-  --run-root /fresh/browser-run-$(date +%s) \
-  --temp-root /path/to/owned/temp \
-  --worktree . \
-  --port 8010 \
-  --exe /path/to/chromium
-```
+If xeHentai is ran from command line interface or interative mode, the program will exit after it finishes the tasks in `h.json` (if exists) and given URL.
 
-The run prepares the fixture, starts the ignored Rust test, waits for
-readiness and health, drives the original UI, runs the independent verifier,
-then shuts the backend down through its sentinel and confirms the owned
-process group is gone. Reports, screenshots, logs and `receipt.json` stay
-under the fresh run root and are not committed.
+If there's no URL given from command line, the program will exit after it finishes the tasks in `h.json`(if exists).
 
-The verifier and its tests can also run alone:
+If program is running on daemon mode (`-d` is set or `daemon` is set to `True`), the program will keep running in background.
 
-```shell
-python tools/browser/verify_webui_49.py /fresh/browser-run/browser-report.json --port 8010
-python tools/browser/test_verify_webui_49.py
-python tools/browser/test_run.py
-```
+### Proxies
 
-`tools/browser/fixtures/browser-report-accepted-historical-3c28436.json` is a
-historical positive control for the verifier, not current evidence. For the
-differential `webui` suite, set `XEH_WEBUI_CHECKOUT` to an independent build of
-the original WebUI at `4e3738ef463fef344e96df613de9a81b4cda4b4e` and
-`XEH_BROWSER_REPORT` to the report from a browser run.
-`tools/browser/compare_webui_pack.py` byte-compares two such local builds,
-excluding source maps and `PROVENANCE`; it is a development tool and CI no
-longer needs it, because the tracked `ui/` it used to compare against is gone.
+xeHentai supports two types of proxies:
 
-The dependency `pd-vm` is pinned to the RustScript revision
-`2f433edab3f1907e8cb060e901357d7e2af016ce`.
+ - socks proxy: `socks5h://127.0.0.1:1080`. If you want to resolve DNS on client side, use `socks5://127.0.0.1:1080`.
+ - http(s) proxy: `http://127.0.0.1:8080`.
 
-## CI
+Multiple proxies can be specified at the same time. The format can be like : `['socks5h://127.0.0.1:1080', 'http://127.0.0.1:8080']`. 
 
-`.github/workflows/ci.yml` runs on GitHub Actions:
+By default proxies are used to download images and scan webpages. If you don't want to use proxy on downloading images, set `proxy_image` to `False`.
 
-- **Linux**: formatting, strict Clippy, a materialization of the fixed upstream
-  WebUI build into the ignored `ui/` directory, the unit tests, the Python tool
-  tests with the pinned oracle and Pillow, a release build, packaging and a
-  package RPC smoke test, a real browser run of that UI with the independent
-  49-check verifier, and one differential run of all suites (two internal
-  rounds) followed by `--verify-all` bound to the checked-out HEAD.
-- **macOS / Windows**: native consumer execution; these jobs run for a tag.
 
-Branch and pull-request CI does no release publishing and uses no repository
-secrets. `.github/workflows/release.yml` runs on a tag push (or an explicit
-dispatch for an existing tag): it builds the release executable, packages one
-archive per platform with `tools/package_dist.py`, smoke-starts the unpacked
-package, and publishes the three assets on the GitHub release for that tag.
+If you only want to use proxy to download image, set `proxy_image_only` to **True** in `config.rss` or use the `--proxy-image-only` CLI option. If both `proxy_image` and `proxy_image_only` are set to **True**, `proxy_image` will be ignored.
 
-## Platform support
+### Download range
 
-| Area | Linux | Windows | macOS |
-| --- | --- | --- | --- |
-| Build | supported | compile-checked in CI | compile-checked in CI |
-| Runtime / CLI | supported and tested | not verified | not verified |
-| Confined gallery, ZIP and task-root reads | supported | unsupported (refused explicitly) | unsupported (refused explicitly) |
-| `--daemon` | fork implementation | unsupported (reported) | Unix code path, not verified |
-| RSS-only update application (four scripts, no exe) | supported and tested | not verified | not verified |
+Download ranges are set in format `start_positoin-end_positoin`. For example, `5-10` means number download first 5 to 10 images, including 5 and 10. Or use `15` to download number 15 only.
 
-The confined-read implementation uses Linux directory handles. On other
-platforms those reads are refused rather than performed with weaker checks, so
-gallery download/archive behaviour is currently Linux-only. See the table
-before relying on any non-Linux build.
+Multiple ranges can be seperated with comma. For example,`5-10,15`.
 
-## Layout
+If no range is given, xeHentai will download all images.
 
-- `src/` — Rust host code (`main.rs`, `cli.rs`, `config.rs`, `const.rs`,
-  `i18n.rs`, `util/`, `worker.rs`, `rpc/`, `filters/`, `updater/`, `task/`).
-- `rss/` — RustScript sources (kept separate from Rust).
-- `locales/` — translated YAML resources (`en_us`, `zh_hans`, `zh_hant`).
-- `ui/` — not tracked. CI materializes the fixed upstream WebUI build here for
-  the browser proofs; at run time the server proxies `/ui/` and `/static/`
-  instead of reading it.
-- `tools/` — comparison harness, feature inventory, tool tests and the release
-  packager.
-- `config.example.rss` — example user configuration.
+
+## Misc
+
+### Image limit
+
+Downloading images will be count towards image limit. This is calculated regarding the popularity of gallery, the server load and/or Hentai@Home bandwidth by e-hentai server.
 
 ## License
 
-GPLv3, same as the original project. See `LICENSE.txt` and the original
-copyright notices.
+GPLv3
+***
+![Blog](https://s.w.org/about/images/logos/wordpress-logo-32-blue.png)&nbsp;&nbsp;[Blog](https://yooooo.us)
