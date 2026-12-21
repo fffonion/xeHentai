@@ -12,8 +12,9 @@ use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use vm::{
-    CompileSourceFileOptions, HostApiCatalog, HostFunctionRegistry, SourceFlavor, Value, VmStatus,
-    compile_source_with_flavor_and_options,
+    CompileSourceFileOptions, HostApiBuilder, HostApiCatalog, HostFunctionRegistry,
+    HostStructField, HostStructSchema, HostTypeSchema, SourceFlavor, Value, VmStatus,
+    catalog_named_struct_schemas, compile_source_with_flavor_and_options,
 };
 
 pub const CONFIG_FILE: &str = "config.rss";
@@ -250,16 +251,372 @@ fn read_text(path: &Path, limit: Option<usize>) -> Result<String, ConfigError> {
     })
 }
 
+/// The named struct a configuration module may annotate against.
+///
+/// The shape lives here, not in `config.rss`: a configuration file only carries
+/// values.
+const CONFIG_STRUCT: &str = "Config";
+
+/// How one configuration field is shaped, parsed, stored and rendered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldKind {
+    Bool,
+    Int,
+    Text,
+    TextList,
+    IntList,
+    RangeList,
+}
+
+/// One configuration field's value, independent of its Rust storage.
+#[derive(Clone, Debug, PartialEq)]
+enum FieldValue {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+    TextList(Vec<String>),
+    IntList(Vec<i64>),
+    RangeList(Vec<[i64; 2]>),
+    /// Stored as `Option<_>` in [`Config`] and not set.
+    Unset,
+}
+
+/// One row of the single configuration field table.
+///
+/// The table drives everything that touches a field name: the host struct the
+/// compiler installs, `config.rss` decoding and encoding, the field inventory
+/// used to reject unknown keys, and the packaged example file.
+struct FieldSpec {
+    name: &'static str,
+    kind: FieldKind,
+    /// Stored as `Option<_>`; an absent key means "not set".
+    optional: bool,
+    read: fn(&Config) -> FieldValue,
+    write: fn(&mut Config, FieldValue),
+}
+
+fn unwrap_bool(value: FieldValue) -> bool {
+    match value {
+        FieldValue::Bool(value) => value,
+        other => panic!("field table wrote {other:?} into a bool field"),
+    }
+}
+
+fn unwrap_int(value: FieldValue) -> i64 {
+    match value {
+        FieldValue::Int(value) => value,
+        other => panic!("field table wrote {other:?} into an int field"),
+    }
+}
+
+fn unwrap_text(value: FieldValue) -> String {
+    match value {
+        FieldValue::Text(value) => value,
+        other => panic!("field table wrote {other:?} into a text field"),
+    }
+}
+
+fn unwrap_text_list(value: FieldValue) -> Vec<String> {
+    match value {
+        FieldValue::TextList(value) => value,
+        other => panic!("field table wrote {other:?} into a text list field"),
+    }
+}
+
+fn unwrap_int_list(value: FieldValue) -> Vec<i64> {
+    match value {
+        FieldValue::IntList(value) => value,
+        other => panic!("field table wrote {other:?} into an int list field"),
+    }
+}
+
+fn unwrap_range_list(value: FieldValue) -> Vec<[i64; 2]> {
+    match value {
+        FieldValue::RangeList(value) => value,
+        other => panic!("field table wrote {other:?} into a range list field"),
+    }
+}
+
+fn unwrap_optional_int(value: FieldValue) -> Option<i64> {
+    match value {
+        FieldValue::Unset => None,
+        other => Some(unwrap_int(other)),
+    }
+}
+
+fn unwrap_optional_text(value: FieldValue) -> Option<String> {
+    match value {
+        FieldValue::Unset => None,
+        other => Some(unwrap_text(other)),
+    }
+}
+
+fn unwrap_optional_range_list(value: FieldValue) -> Option<Vec<[i64; 2]>> {
+    match value {
+        FieldValue::Unset => None,
+        other => Some(unwrap_range_list(other)),
+    }
+}
+
+const FIELD_SPECS: [FieldSpec; 25] = [
+    FieldSpec {
+        name: "daemon",
+        kind: FieldKind::Bool,
+        optional: false,
+        read: |config: &Config| FieldValue::Bool(config.daemon),
+        write: |config: &mut Config, value: FieldValue| config.daemon = unwrap_bool(value),
+    },
+    FieldSpec {
+        name: "dir",
+        kind: FieldKind::Text,
+        optional: false,
+        read: |config: &Config| FieldValue::Text(config.dir.clone()),
+        write: |config: &mut Config, value: FieldValue| config.dir = unwrap_text(value),
+    },
+    FieldSpec {
+        name: "download_ori",
+        kind: FieldKind::Bool,
+        optional: false,
+        read: |config: &Config| FieldValue::Bool(config.download_ori),
+        write: |config: &mut Config, value: FieldValue| config.download_ori = unwrap_bool(value),
+    },
+    FieldSpec {
+        name: "jpn_title",
+        kind: FieldKind::Bool,
+        optional: false,
+        read: |config: &Config| FieldValue::Bool(config.jpn_title),
+        write: |config: &mut Config, value: FieldValue| config.jpn_title = unwrap_bool(value),
+    },
+    FieldSpec {
+        name: "rename_ori",
+        kind: FieldKind::Bool,
+        optional: false,
+        read: |config: &Config| FieldValue::Bool(config.rename_ori),
+        write: |config: &mut Config, value: FieldValue| config.rename_ori = unwrap_bool(value),
+    },
+    FieldSpec {
+        name: "proxy",
+        kind: FieldKind::TextList,
+        optional: false,
+        read: |config: &Config| FieldValue::TextList(config.proxy.clone()),
+        write: |config: &mut Config, value: FieldValue| config.proxy = unwrap_text_list(value),
+    },
+    FieldSpec {
+        name: "proxy_image",
+        kind: FieldKind::Bool,
+        optional: false,
+        read: |config: &Config| FieldValue::Bool(config.proxy_image),
+        write: |config: &mut Config, value: FieldValue| config.proxy_image = unwrap_bool(value),
+    },
+    FieldSpec {
+        name: "proxy_image_only",
+        kind: FieldKind::Bool,
+        optional: false,
+        read: |config: &Config| FieldValue::Bool(config.proxy_image_only),
+        write: |config: &mut Config, value: FieldValue| {
+            config.proxy_image_only = unwrap_bool(value)
+        },
+    },
+    FieldSpec {
+        name: "rpc_interface",
+        kind: FieldKind::Text,
+        optional: false,
+        read: |config: &Config| FieldValue::Text(config.rpc_interface.clone()),
+        write: |config: &mut Config, value: FieldValue| config.rpc_interface = unwrap_text(value),
+    },
+    FieldSpec {
+        name: "rpc_port",
+        kind: FieldKind::Int,
+        optional: true,
+        read: |config: &Config| match config.rpc_port {
+            Some(value) => FieldValue::Int(value),
+            None => FieldValue::Unset,
+        },
+        write: |config: &mut Config, value: FieldValue| {
+            config.rpc_port = unwrap_optional_int(value)
+        },
+    },
+    FieldSpec {
+        name: "rpc_secret",
+        kind: FieldKind::Text,
+        optional: true,
+        read: |config: &Config| match &config.rpc_secret {
+            Some(value) => FieldValue::Text(value.clone()),
+            None => FieldValue::Unset,
+        },
+        write: |config: &mut Config, value: FieldValue| {
+            config.rpc_secret = unwrap_optional_text(value)
+        },
+    },
+    FieldSpec {
+        name: "rpc_open_browser",
+        kind: FieldKind::Bool,
+        optional: false,
+        read: |config: &Config| FieldValue::Bool(config.rpc_open_browser),
+        write: |config: &mut Config, value: FieldValue| {
+            config.rpc_open_browser = unwrap_bool(value)
+        },
+    },
+    FieldSpec {
+        name: "make_archive",
+        kind: FieldKind::Bool,
+        optional: false,
+        read: |config: &Config| FieldValue::Bool(config.make_archive),
+        write: |config: &mut Config, value: FieldValue| config.make_archive = unwrap_bool(value),
+    },
+    FieldSpec {
+        name: "download_range",
+        kind: FieldKind::RangeList,
+        optional: true,
+        read: |config: &Config| match &config.download_range {
+            Some(rows) => FieldValue::RangeList(rows.clone()),
+            None => FieldValue::Unset,
+        },
+        write: |config: &mut Config, value: FieldValue| {
+            config.download_range = unwrap_optional_range_list(value)
+        },
+    },
+    FieldSpec {
+        name: "scan_thread_cnt",
+        kind: FieldKind::Int,
+        optional: false,
+        read: |config: &Config| FieldValue::Int(config.scan_thread_cnt),
+        write: |config: &mut Config, value: FieldValue| config.scan_thread_cnt = unwrap_int(value),
+    },
+    FieldSpec {
+        name: "download_thread_cnt",
+        kind: FieldKind::Int,
+        optional: false,
+        read: |config: &Config| FieldValue::Int(config.download_thread_cnt),
+        write: |config: &mut Config, value: FieldValue| {
+            config.download_thread_cnt = unwrap_int(value)
+        },
+    },
+    FieldSpec {
+        name: "download_timeout",
+        kind: FieldKind::Int,
+        optional: false,
+        read: |config: &Config| FieldValue::Int(config.download_timeout),
+        write: |config: &mut Config, value: FieldValue| config.download_timeout = unwrap_int(value),
+    },
+    FieldSpec {
+        name: "ignored_errors",
+        kind: FieldKind::IntList,
+        optional: false,
+        read: |config: &Config| FieldValue::IntList(config.ignored_errors.clone()),
+        write: |config: &mut Config, value: FieldValue| {
+            config.ignored_errors = unwrap_int_list(value)
+        },
+    },
+    FieldSpec {
+        name: "log_path",
+        kind: FieldKind::Text,
+        optional: false,
+        read: |config: &Config| FieldValue::Text(config.log_path.clone()),
+        write: |config: &mut Config, value: FieldValue| config.log_path = unwrap_text(value),
+    },
+    FieldSpec {
+        name: "log_verbose",
+        kind: FieldKind::Int,
+        optional: false,
+        read: |config: &Config| FieldValue::Int(config.log_verbose),
+        write: |config: &mut Config, value: FieldValue| config.log_verbose = unwrap_int(value),
+    },
+    FieldSpec {
+        name: "save_tasks",
+        kind: FieldKind::Bool,
+        optional: false,
+        read: |config: &Config| FieldValue::Bool(config.save_tasks),
+        write: |config: &mut Config, value: FieldValue| config.save_tasks = unwrap_bool(value),
+    },
+    FieldSpec {
+        name: "delete_task_files",
+        kind: FieldKind::Bool,
+        optional: false,
+        read: |config: &Config| FieldValue::Bool(config.delete_task_files),
+        write: |config: &mut Config, value: FieldValue| {
+            config.delete_task_files = unwrap_bool(value)
+        },
+    },
+    FieldSpec {
+        name: "low_speed_threshold",
+        kind: FieldKind::Int,
+        optional: false,
+        read: |config: &Config| FieldValue::Int(config.low_speed_threshold),
+        write: |config: &mut Config, value: FieldValue| {
+            config.low_speed_threshold = unwrap_int(value)
+        },
+    },
+    FieldSpec {
+        name: "auto_update",
+        kind: FieldKind::Text,
+        optional: false,
+        read: |config: &Config| FieldValue::Text(config.auto_update.clone()),
+        write: |config: &mut Config, value: FieldValue| config.auto_update = unwrap_text(value),
+    },
+    FieldSpec {
+        name: "update_beta_channel",
+        kind: FieldKind::Bool,
+        optional: false,
+        read: |config: &Config| FieldValue::Bool(config.update_beta_channel),
+        write: |config: &mut Config, value: FieldValue| {
+            config.update_beta_channel = unwrap_bool(value)
+        },
+    },
+];
+
+fn field_spec(name: &str) -> Option<&'static FieldSpec> {
+    FIELD_SPECS.iter().find(|spec| spec.name == name)
+}
+
+/// The plain type a configuration file may use for one field.
+///
+/// Optional fields are declared with their payload type: a file writes the
+/// value it wants and omits the key to leave it unset, so `Some(...)` never has
+/// to appear in a configuration file.
+fn host_type(kind: FieldKind) -> HostTypeSchema {
+    match kind {
+        FieldKind::Bool => HostTypeSchema::Bool,
+        FieldKind::Int => HostTypeSchema::Int,
+        FieldKind::Text => HostTypeSchema::String,
+        FieldKind::TextList => HostTypeSchema::Array(Box::new(HostTypeSchema::String)),
+        FieldKind::IntList => HostTypeSchema::Array(Box::new(HostTypeSchema::Int)),
+        FieldKind::RangeList => HostTypeSchema::Array(Box::new(HostTypeSchema::Array(Box::new(
+            HostTypeSchema::Int,
+        )))),
+    }
+}
+
 /// The only host catalog configuration modules are compiled against.
 ///
 /// A configuration module is a pure data export: it imports no host module and
-/// calls no host function, so the minimal catalog advertises nothing.
+/// calls no host function, so the catalog advertises no functions. It does
+/// carry the `Config` struct so a module can annotate against the shape the
+/// application owns instead of redeclaring it.
 fn config_catalog() -> Arc<HostApiCatalog> {
+    static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
+    Arc::clone(CATALOG.get_or_init(|| {
+        let mut builder = HostApiBuilder::new();
+        let fields = FIELD_SPECS
+            .iter()
+            .map(|spec| HostStructField::new(spec.name, host_type(spec.kind)))
+            .collect();
+        builder.named_struct(HostStructSchema::new(CONFIG_STRUCT, fields));
+        Arc::new(builder.build().expect("configuration catalog"))
+    }))
+}
+
+/// The catalog for a module that declares its own `Config` struct.
+///
+/// Installing the host struct would make that declaration a duplicate schema
+/// error, so a self-declaring module keeps the empty catalog it was written
+/// against.
+fn legacy_catalog() -> Arc<HostApiCatalog> {
     static CATALOG: OnceLock<Arc<HostApiCatalog>> = OnceLock::new();
     Arc::clone(CATALOG.get_or_init(|| Arc::new(HostApiCatalog::default())))
 }
 
-/// The only host registry configuration modules are bound to.
+/// The only host registries configuration modules are bound to.
 ///
 /// [`HostFunctionRegistry::restricted`] keeps the standard surface registered
 /// but grants neither builtin nor host-import capabilities; binding through
@@ -269,7 +626,44 @@ fn config_catalog() -> Arc<HostApiCatalog> {
 /// surface nor run any other host builtin.
 fn config_registry() -> &'static HostFunctionRegistry {
     static REGISTRY: OnceLock<HostFunctionRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = HostFunctionRegistry::restricted();
+        registry
+            .install_named_struct_schemas(catalog_named_struct_schemas(config_catalog().as_ref()))
+            .expect("configuration struct bodies");
+        registry
+    })
+}
+
+fn legacy_registry() -> &'static HostFunctionRegistry {
+    static REGISTRY: OnceLock<HostFunctionRegistry> = OnceLock::new();
     REGISTRY.get_or_init(HostFunctionRegistry::restricted)
+}
+
+/// True when the source declares its own `Config` struct.
+fn declares_config_struct(source: &str) -> bool {
+    static DECL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^[ 	]*struct[ 	]+Config[ 	]*\{").expect("struct declaration regex")
+    });
+    source
+        .lines()
+        .any(|line| DECL.is_match(line.trim_start_matches(' ')))
+}
+
+fn catalog_for(source: &str) -> Arc<HostApiCatalog> {
+    if declares_config_struct(source) {
+        legacy_catalog()
+    } else {
+        config_catalog()
+    }
+}
+
+fn registry_for(source: &str) -> &'static HostFunctionRegistry {
+    if declares_config_struct(source) {
+        legacy_registry()
+    } else {
+        config_registry()
+    }
 }
 
 impl Config {
@@ -382,7 +776,11 @@ impl Config {
         }
     }
 
-    /// Encode this configuration as a RustScript module exporting `Config`.
+    /// Encode this configuration as a configuration module.
+    ///
+    /// The module is a plain map literal: the schema lives in [`FIELD_SPECS`],
+    /// so a file carries values only. Unset optional fields are omitted, which
+    /// is exactly what a hand-written file expresses by leaving the key out.
     pub fn encode_rss(&self) -> Result<String, ConfigError> {
         validate(self)?;
         let mut out = String::new();
@@ -390,133 +788,21 @@ impl Config {
             "// Generated by xeHentai. config.rss is the configuration source of truth.\n",
         );
         out.push_str(
-            "// The legacy config.py is imported only once; edit this file afterwards.\n\n",
+            "// Keep only the keys you want to change; a missing key uses the built-in default.\n",
         );
-        out.push_str("struct Config {\n");
-        let fields: [(&str, &str); 25] = [
-            ("daemon", "bool"),
-            ("dir", "string"),
-            ("download_ori", "bool"),
-            ("jpn_title", "bool"),
-            ("rename_ori", "bool"),
-            ("proxy", "[string]"),
-            ("proxy_image", "bool"),
-            ("proxy_image_only", "bool"),
-            ("rpc_interface", "string"),
-            ("rpc_port", "Option<int>"),
-            ("rpc_secret", "Option<string>"),
-            ("rpc_open_browser", "bool"),
-            ("make_archive", "bool"),
-            ("download_range", "Option<[[int]]>"),
-            ("scan_thread_cnt", "int"),
-            ("download_thread_cnt", "int"),
-            ("download_timeout", "int"),
-            ("ignored_errors", "[int]"),
-            ("log_path", "string"),
-            ("log_verbose", "int"),
-            ("save_tasks", "bool"),
-            ("delete_task_files", "bool"),
-            ("low_speed_threshold", "int"),
-            ("auto_update", "string"),
-            ("update_beta_channel", "bool"),
-        ];
-        for (name, ty) in fields {
-            out.push_str(&format!("    {name}: {ty},\n"));
+        out.push_str("// The legacy config.py is imported once; edit this file afterwards.\n\n{\n");
+        for spec in &FIELD_SPECS {
+            let value = (spec.read)(self);
+            if value == FieldValue::Unset {
+                continue;
+            }
+            out.push_str(&format!(
+                "    {}: {},\n",
+                spec.name,
+                render_value(spec.kind, &value)?
+            ));
         }
-        out.push_str("}\n\nfn config() -> Config {\n    {\n");
-        out.push_str(&format!("        daemon: {},\n", self.daemon));
-        out.push_str(&format!("        dir: {},\n", rss_string(&self.dir)?));
-        out.push_str(&format!("        download_ori: {},\n", self.download_ori));
-        out.push_str(&format!("        jpn_title: {},\n", self.jpn_title));
-        out.push_str(&format!("        rename_ori: {},\n", self.rename_ori));
-        out.push_str(&format!(
-            "        proxy: {},\n",
-            rss_string_array(&self.proxy)?
-        ));
-        out.push_str(&format!("        proxy_image: {},\n", self.proxy_image));
-        out.push_str(&format!(
-            "        proxy_image_only: {},\n",
-            self.proxy_image_only
-        ));
-        out.push_str(&format!(
-            "        rpc_interface: {},\n",
-            rss_string(&self.rpc_interface)?
-        ));
-        out.push_str(&format!(
-            "        rpc_port: {},\n",
-            match self.rpc_port {
-                Some(value) => format!("Some({value})"),
-                None => "None".to_string(),
-            }
-        ));
-        out.push_str(&format!(
-            "        rpc_secret: {},\n",
-            match &self.rpc_secret {
-                Some(value) => format!("Some({})", rss_string(value)?),
-                None => "None".into(),
-            }
-        ));
-        out.push_str(&format!(
-            "        rpc_open_browser: {},\n",
-            self.rpc_open_browser
-        ));
-        out.push_str(&format!("        make_archive: {},\n", self.make_archive));
-        out.push_str(&format!(
-            "        download_range: {},\n",
-            match &self.download_range {
-                Some(rows) => format!(
-                    "Some([{}])",
-                    rows.iter()
-                        .map(|row| format!("[{}, {}]", row[0], row[1]))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                None => "None".into(),
-            }
-        ));
-        out.push_str(&format!(
-            "        scan_thread_cnt: {},\n",
-            self.scan_thread_cnt
-        ));
-        out.push_str(&format!(
-            "        download_thread_cnt: {},\n",
-            self.download_thread_cnt
-        ));
-        out.push_str(&format!(
-            "        download_timeout: {},\n",
-            self.download_timeout
-        ));
-        out.push_str(&format!(
-            "        ignored_errors: [{}],\n",
-            self.ignored_errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-        out.push_str(&format!(
-            "        log_path: {},\n",
-            rss_string(&self.log_path)?
-        ));
-        out.push_str(&format!("        log_verbose: {},\n", self.log_verbose));
-        out.push_str(&format!("        save_tasks: {},\n", self.save_tasks));
-        out.push_str(&format!(
-            "        delete_task_files: {},\n",
-            self.delete_task_files
-        ));
-        out.push_str(&format!(
-            "        low_speed_threshold: {},\n",
-            self.low_speed_threshold
-        ));
-        out.push_str(&format!(
-            "        auto_update: {},\n",
-            rss_string(&self.auto_update)?
-        ));
-        out.push_str(&format!(
-            "        update_beta_channel: {},\n",
-            self.update_beta_channel
-        ));
-        out.push_str("    }\n}\n\nconfig();\n");
+        out.push_str("};\n");
         Ok(out)
     }
 
@@ -527,12 +813,12 @@ impl Config {
     /// denied without any process, filesystem or network side effect, and the
     /// default host fallback is never installed.
     pub fn decode_rss(source: &str) -> Result<Config, ConfigError> {
-        let options = CompileSourceFileOptions::new().with_host_api_catalog(config_catalog());
+        let options = CompileSourceFileOptions::new().with_host_api_catalog(catalog_for(source));
         let compiled =
             compile_source_with_flavor_and_options(source, SourceFlavor::RustScript, options)
                 .map_err(|error| ConfigError::RssCompile(error.to_string()))?;
         let mut vm = crate::guest_boundary::open_vm(compiled.program);
-        config_registry()
+        registry_for(source)
             .bind_vm_cached(&mut vm)
             .map_err(|error| ConfigError::RssDenied(error.to_string()))?;
         let status = vm
@@ -637,202 +923,157 @@ fn write_stage(root: &Path, source: &str) -> Result<PathBuf, ConfigError> {
     Ok(stage)
 }
 
-fn field<'a>(map: &'a vm::VmMap, name: &str) -> Option<&'a Value> {
-    map.get(&Value::string(name))
-}
-
-fn required<'a>(map: &'a vm::VmMap, name: &str) -> Result<&'a Value, ConfigError> {
-    field(map, name).ok_or_else(|| ConfigError::RssShape(format!("missing field '{name}'")))
-}
-
-/// The payload of one field the `Config` struct declares as `Option<T>`.
-///
-/// The generated module always emits the field; absence is the canonical
-/// `None` carrier, decided by its Boolean tag and never by a physical
-/// Null, so `Some("")` and `Some(0)` stay present values.
-fn optional_payload<'a>(map: &'a vm::VmMap, name: &str) -> Result<Option<&'a Value>, ConfigError> {
-    let value = required(map, name)?;
-    crate::guest_boundary::decode(value)
-        .map_err(|reason| ConfigError::RssShape(format!("field '{name}': {reason}")))
-}
-
 fn shape(name: &str, expected: &str, actual: &Value) -> ConfigError {
     ConfigError::RssShape(format!(
         "field '{name}' must be {expected}, found {actual:?}"
     ))
 }
 
-fn get_bool(map: &vm::VmMap, name: &str) -> Result<bool, ConfigError> {
-    match required(map, name)? {
-        Value::Bool(value) => Ok(*value),
-        other => Err(shape(name, "bool", other)),
-    }
-}
-
-fn get_int(map: &vm::VmMap, name: &str) -> Result<i64, ConfigError> {
-    match required(map, name)? {
-        Value::Int(value) => Ok(*value),
-        other => Err(shape(name, "int", other)),
-    }
-}
-
-fn get_string(map: &vm::VmMap, name: &str) -> Result<String, ConfigError> {
-    match required(map, name)? {
-        Value::String(value) => Ok((**value).clone()),
-        other => Err(shape(name, "string", other)),
-    }
-}
-
-fn get_optional_int(map: &vm::VmMap, name: &str) -> Result<Option<i64>, ConfigError> {
-    match optional_payload(map, name)? {
-        None => Ok(None),
-        Some(Value::Int(value)) => Ok(Some(*value)),
-        Some(other) => Err(shape(name, "Option<int>", other)),
-    }
-}
-
-fn get_optional_string(map: &vm::VmMap, name: &str) -> Result<Option<String>, ConfigError> {
-    match optional_payload(map, name)? {
-        None => Ok(None),
-        Some(Value::String(value)) => Ok(Some((**value).clone())),
-        Some(other) => Err(shape(name, "Option<string>", other)),
-    }
-}
-
-fn get_string_array(map: &vm::VmMap, name: &str) -> Result<Vec<String>, ConfigError> {
-    match required(map, name)? {
-        Value::Array(items) => items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| match item {
-                Value::String(value) => Ok((**value).clone()),
-                other => Err(ConfigError::RssShape(format!(
-                    "field '{name}[{index}]' must be string, found {other:?}"
-                ))),
-            })
-            .collect(),
-        other => Err(shape(name, "[string]", other)),
-    }
-}
-
-fn get_int_array(map: &vm::VmMap, name: &str) -> Result<Vec<i64>, ConfigError> {
-    match required(map, name)? {
-        Value::Array(items) => items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| match item {
-                Value::Int(value) => Ok(*value),
-                other => Err(ConfigError::RssShape(format!(
-                    "field '{name}[{index}]' must be int, found {other:?}"
-                ))),
-            })
-            .collect(),
-        other => Err(shape(name, "[int]", other)),
-    }
-}
-
-fn get_download_range(map: &vm::VmMap, name: &str) -> Result<Option<Vec<[i64; 2]>>, ConfigError> {
-    match optional_payload(map, name)? {
-        None => Ok(None),
-        Some(Value::Array(rows)) => {
-            let mut out = Vec::with_capacity(rows.len());
-            for (index, row) in rows.iter().enumerate() {
-                let Value::Array(pair) = row else {
-                    return Err(ConfigError::RssShape(format!(
-                        "field '{name}[{index}]' must be a pair, found {row:?}"
-                    )));
-                };
-                if pair.len() != 2 {
-                    return Err(ConfigError::RssShape(format!(
-                        "field '{name}[{index}]' must have exactly two elements"
-                    )));
-                }
-                let (Value::Int(start), Value::Int(end)) = (&pair[0], &pair[1]) else {
-                    return Err(ConfigError::RssShape(format!(
-                        "field '{name}[{index}]' must contain two ints"
-                    )));
-                };
-                out.push([*start, *end]);
-            }
-            Ok(Some(out))
+/// Render one decoded field as the literal a configuration module accepts.
+fn render_value(kind: FieldKind, value: &FieldValue) -> Result<String, ConfigError> {
+    Ok(match (kind, value) {
+        (FieldKind::Bool, FieldValue::Bool(value)) => value.to_string(),
+        (FieldKind::Int, FieldValue::Int(value)) => value.to_string(),
+        (FieldKind::Text, FieldValue::Text(value)) => rss_string(value)?,
+        (FieldKind::TextList, FieldValue::TextList(values)) => rss_string_array(values)?,
+        (FieldKind::IntList, FieldValue::IntList(values)) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        (FieldKind::RangeList, FieldValue::RangeList(rows)) => format!(
+            "[{}]",
+            rows.iter()
+                .map(|row| format!("[{}, {}]", row[0], row[1]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        (kind, value) => {
+            return Err(ConfigError::InvalidValue {
+                line: 0,
+                key: "config.rss".into(),
+                detail: format!("cannot render {value:?} as {kind:?}"),
+            });
         }
-        Some(other) => Err(shape(name, "Option<[[int]]>", other)),
+    })
+}
+
+/// Decode one field, accepting both writer forms.
+///
+/// An optional field accepts the canonical `Some(payload)` carrier a generated
+/// file used to carry, but a plain payload is the form a hand-written file
+/// uses; absence of the key is what expresses "not set".
+fn parse_value(spec: &FieldSpec, value: &Value) -> Result<FieldValue, ConfigError> {
+    let mut plain = value;
+    if spec.optional {
+        match crate::guest_boundary::decode(value) {
+            Ok(None) => return Ok(FieldValue::Unset),
+            Ok(Some(payload)) => plain = payload,
+            Err(_) => {}
+        }
+    }
+    match spec.kind {
+        FieldKind::Bool => match plain {
+            Value::Bool(value) => Ok(FieldValue::Bool(*value)),
+            other => Err(shape(spec.name, "bool", other)),
+        },
+        FieldKind::Int => match plain {
+            Value::Int(value) => Ok(FieldValue::Int(*value)),
+            other => Err(shape(spec.name, "int", other)),
+        },
+        FieldKind::Text => match plain {
+            Value::String(value) => Ok(FieldValue::Text((**value).clone())),
+            other => Err(shape(spec.name, "string", other)),
+        },
+        FieldKind::TextList => match plain {
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| match item {
+                    Value::String(value) => Ok((**value).clone()),
+                    other => Err(ConfigError::RssShape(format!(
+                        "field '{name}[{index}]' must be string, found {other:?}",
+                        name = spec.name
+                    ))),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(FieldValue::TextList),
+            other => Err(shape(spec.name, "[string]", other)),
+        },
+        FieldKind::IntList => match plain {
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| match item {
+                    Value::Int(value) => Ok(*value),
+                    other => Err(ConfigError::RssShape(format!(
+                        "field '{name}[{index}]' must be int, found {other:?}",
+                        name = spec.name
+                    ))),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(FieldValue::IntList),
+            other => Err(shape(spec.name, "[int]", other)),
+        },
+        FieldKind::RangeList => match plain {
+            Value::Array(rows) => {
+                let mut out = Vec::with_capacity(rows.len());
+                for (index, row) in rows.iter().enumerate() {
+                    let Value::Array(pair) = row else {
+                        return Err(ConfigError::RssShape(format!(
+                            "field '{name}[{index}]' must be a pair, found {row:?}",
+                            name = spec.name
+                        )));
+                    };
+                    if pair.len() != 2 {
+                        return Err(ConfigError::RssShape(format!(
+                            "field '{name}[{index}]' must have exactly two elements",
+                            name = spec.name
+                        )));
+                    }
+                    let (Value::Int(start), Value::Int(end)) = (&pair[0], &pair[1]) else {
+                        return Err(ConfigError::RssShape(format!(
+                            "field '{name}[{index}]' must contain two ints",
+                            name = spec.name
+                        )));
+                    };
+                    out.push([*start, *end]);
+                }
+                Ok(FieldValue::RangeList(out))
+            }
+            other => Err(shape(spec.name, "[[int]]", other)),
+        },
     }
 }
 
-const FIELD_NAMES: [&str; 25] = [
-    "daemon",
-    "dir",
-    "download_ori",
-    "jpn_title",
-    "rename_ori",
-    "proxy",
-    "proxy_image",
-    "proxy_image_only",
-    "rpc_interface",
-    "rpc_port",
-    "rpc_secret",
-    "rpc_open_browser",
-    "make_archive",
-    "download_range",
-    "scan_thread_cnt",
-    "download_thread_cnt",
-    "download_timeout",
-    "ignored_errors",
-    "log_path",
-    "log_verbose",
-    "save_tasks",
-    "delete_task_files",
-    "low_speed_threshold",
-    "auto_update",
-    "update_beta_channel",
-];
-
+/// Read the configuration a module produced.
+///
+/// Every key is checked against [`FIELD_SPECS`]; a key that is absent keeps the
+/// built-in default, so a file only carries the values it wants to change.
 fn extract_config(value: &Value) -> Result<Config, ConfigError> {
     let Value::Map(map) = value else {
         return Err(ConfigError::RssShape(format!(
-            "configuration module must return a Config struct, found {value:?}"
+            "configuration module must return a Config-shaped map, found {value:?}"
         )));
     };
-    for (key, _) in map.iter() {
+    let mut config = Config::default();
+    for (key, item) in map.iter() {
         let Value::String(name) = key else {
             return Err(ConfigError::RssShape(format!(
-                "configuration struct has a non-string key {key:?}"
+                "configuration map has a non-string key {key:?}"
             )));
         };
-        if !FIELD_NAMES.contains(&name.as_str()) {
+        let Some(spec) = field_spec(name.as_str()) else {
             return Err(ConfigError::RssShape(format!(
-                "configuration struct has unknown field '{name}'"
+                "configuration map has unknown field '{name}'"
             )));
-        }
+        };
+        let parsed = parse_value(spec, item)?;
+        (spec.write)(&mut config, parsed);
     }
-    let config = Config {
-        daemon: get_bool(map, "daemon")?,
-        dir: get_string(map, "dir")?,
-        download_ori: get_bool(map, "download_ori")?,
-        jpn_title: get_bool(map, "jpn_title")?,
-        rename_ori: get_bool(map, "rename_ori")?,
-        proxy: get_string_array(map, "proxy")?,
-        proxy_image: get_bool(map, "proxy_image")?,
-        proxy_image_only: get_bool(map, "proxy_image_only")?,
-        rpc_interface: get_string(map, "rpc_interface")?,
-        rpc_port: get_optional_int(map, "rpc_port")?,
-        rpc_secret: get_optional_string(map, "rpc_secret")?,
-        rpc_open_browser: get_bool(map, "rpc_open_browser")?,
-        make_archive: get_bool(map, "make_archive")?,
-        download_range: get_download_range(map, "download_range")?,
-        scan_thread_cnt: get_int(map, "scan_thread_cnt")?,
-        download_thread_cnt: get_int(map, "download_thread_cnt")?,
-        download_timeout: get_int(map, "download_timeout")?,
-        ignored_errors: get_int_array(map, "ignored_errors")?,
-        log_path: get_string(map, "log_path")?,
-        log_verbose: get_int(map, "log_verbose")?,
-        save_tasks: get_bool(map, "save_tasks")?,
-        delete_task_files: get_bool(map, "delete_task_files")?,
-        low_speed_threshold: get_int(map, "low_speed_threshold")?,
-        auto_update: get_string(map, "auto_update")?,
-        update_beta_channel: get_bool(map, "update_beta_channel")?,
-    };
     validate(&config)?;
     Ok(config)
 }
@@ -846,8 +1087,9 @@ pub fn import_python(source: &str) -> Result<Config, ConfigError> {
         });
     }
     let mut config = Config::default();
+    let mut aliases: Vec<String> = Vec::new();
     for statement in logical_statements(source)? {
-        apply_statement(&mut config, &statement)?;
+        apply_statement(&mut config, &statement, &mut aliases)?;
     }
     validate(&config)?;
     Ok(config)
@@ -984,20 +1226,37 @@ fn finish_statement(statements: &mut Vec<Statement>, current: &mut String, start
     }
 }
 
-fn apply_statement(config: &mut Config, statement: &Statement) -> Result<(), ConfigError> {
+fn apply_statement(
+    config: &mut Config,
+    statement: &Statement,
+    aliases: &mut Vec<String>,
+) -> Result<(), ConfigError> {
     static ASSIGN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]+)$").expect("assignment regex")
     });
+    static CONST_IMPORT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^(?:from\s+xeHentai\s+)?import\s+const(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?$")
+            .expect("const import regex")
+    });
+    let line = statement.line;
+    // The reference config.py documents `import const as __c` so error codes can
+    // be written by name; honour the statement and remember the alias.
+    if let Some(captures) = CONST_IMPORT.captures(&statement.text) {
+        let alias = captures.get(1).map_or("const", |alias| alias.as_str());
+        if !aliases.iter().any(|bound| bound == alias) {
+            aliases.push(alias.to_string());
+        }
+        return Ok(());
+    }
     let Some(captures) = ASSIGN.captures(&statement.text) else {
         return Err(ConfigError::InvalidValue {
-            line: statement.line,
+            line,
             key: "<statement>".into(),
             detail: "expected a simple 'key = value' assignment".into(),
         });
     };
     let key = captures[1].to_string();
     let raw = captures[2].trim_end();
-    let line = statement.line;
 
     match key.as_str() {
         "daemon" => config.daemon = parse_bool(raw, line, &key)?,
@@ -1009,20 +1268,22 @@ fn apply_statement(config: &mut Config, statement: &Statement) -> Result<(), Con
         "proxy_image" => config.proxy_image = parse_bool(raw, line, &key)?,
         "proxy_image_only" => config.proxy_image_only = parse_bool(raw, line, &key)?,
         "rpc_interface" => config.rpc_interface = parse_string(raw, line, &key)?,
-        "rpc_port" => config.rpc_port = Some(parse_int(raw, line, &key)?),
-        "rpc_secret" => config.rpc_secret = Some(parse_string(raw, line, &key)?),
+        // The reference file leaves these unset with a literal None, so None is
+        // the supported spelling for "not set", not a parse error.
+        "rpc_port" => config.rpc_port = parse_optional_int(raw, line, &key, aliases)?,
+        "rpc_secret" => config.rpc_secret = parse_optional_string(raw, line, &key)?,
         "rpc_open_browser" => config.rpc_open_browser = parse_bool(raw, line, &key)?,
         "make_archive" => config.make_archive = parse_bool(raw, line, &key)?,
-        "download_range" => config.download_range = Some(parse_range(raw, line, &key)?),
-        "scan_thread_cnt" => config.scan_thread_cnt = parse_int(raw, line, &key)?,
-        "download_thread_cnt" => config.download_thread_cnt = parse_int(raw, line, &key)?,
-        "download_timeout" => config.download_timeout = parse_int(raw, line, &key)?,
-        "ignored_errors" => config.ignored_errors = parse_int_array(raw, line, &key)?,
+        "download_range" => config.download_range = parse_optional_range(raw, line, &key, aliases)?,
+        "scan_thread_cnt" => config.scan_thread_cnt = parse_int(raw, line, &key, aliases)?,
+        "download_thread_cnt" => config.download_thread_cnt = parse_int(raw, line, &key, aliases)?,
+        "download_timeout" => config.download_timeout = parse_int(raw, line, &key, aliases)?,
+        "ignored_errors" => config.ignored_errors = parse_int_array(raw, line, &key, aliases)?,
         "log_path" => config.log_path = parse_string(raw, line, &key)?,
-        "log_verbose" => config.log_verbose = parse_int(raw, line, &key)?,
+        "log_verbose" => config.log_verbose = parse_int(raw, line, &key, aliases)?,
         "save_tasks" => config.save_tasks = parse_bool(raw, line, &key)?,
         "delete_task_files" => config.delete_task_files = parse_bool(raw, line, &key)?,
-        "low_speed_threshold" => config.low_speed_threshold = parse_int(raw, line, &key)?,
+        "low_speed_threshold" => config.low_speed_threshold = parse_int(raw, line, &key, aliases)?,
         "auto_update" => config.auto_update = parse_string(raw, line, &key)?,
         "update_beta_channel" => config.update_beta_channel = parse_bool(raw, line, &key)?,
         _ => {
@@ -1030,6 +1291,76 @@ fn apply_statement(config: &mut Config, statement: &Statement) -> Result<(), Con
         }
     }
     Ok(())
+}
+
+/// `None` clears an optional field; anything else is parsed as its payload.
+fn parse_optional_int(
+    raw: &str,
+    line: usize,
+    key: &str,
+    aliases: &[String],
+) -> Result<Option<i64>, ConfigError> {
+    if raw == "None" {
+        return Ok(None);
+    }
+    parse_int(raw, line, key, aliases).map(Some)
+}
+
+fn parse_optional_string(raw: &str, line: usize, key: &str) -> Result<Option<String>, ConfigError> {
+    if raw == "None" {
+        return Ok(None);
+    }
+    parse_string(raw, line, key).map(Some)
+}
+
+fn parse_optional_range(
+    raw: &str,
+    line: usize,
+    key: &str,
+    aliases: &[String],
+) -> Result<Option<Vec<[i64; 2]>>, ConfigError> {
+    if raw == "None" {
+        return Ok(None);
+    }
+    parse_range(raw, line, key, aliases).map(Some)
+}
+
+/// The error constants the reference `config.py` exposes through `const`.
+fn const_int(name: &str) -> Option<i64> {
+    Some(match name {
+        "ERR_NO_ERROR" => crate::r#const::ERR_NO_ERROR,
+        "ERR_URL_NOT_RECOGNIZED" => crate::r#const::ERR_URL_NOT_RECOGNIZED,
+        "ERR_CANT_DOWNLOAD_EXH" => crate::r#const::ERR_CANT_DOWNLOAD_EXH,
+        "ERR_ONLY_VISIBLE_EXH" => crate::r#const::ERR_ONLY_VISIBLE_EXH,
+        "ERR_MALFORMED_HATHDL" => crate::r#const::ERR_MALFORMED_HATHDL,
+        "ERR_GALLERY_REMOVED" => crate::r#const::ERR_GALLERY_REMOVED,
+        "ERR_IMAGE_RESAMPLED" => crate::r#const::ERR_IMAGE_RESAMPLED,
+        "ERR_QUOTA_EXCEEDED" => crate::r#const::ERR_QUOTA_EXCEEDED,
+        "ERR_KEY_EXPIRED" => crate::r#const::ERR_KEY_EXPIRED,
+        "ERR_NO_PAGEURL_FOUND" => crate::r#const::ERR_NO_PAGEURL_FOUND,
+        "ERR_CONNECTION_ERROR" => crate::r#const::ERR_CONNECTION_ERROR,
+        "ERR_IP_BANNED" => crate::r#const::ERR_IP_BANNED,
+        "ERR_HATH_NOT_FOUND" => crate::r#const::ERR_HATH_NOT_FOUND,
+        "ERR_IMAGE_BROKEN" => crate::r#const::ERR_IMAGE_BROKEN,
+        "ERR_SCAN_REGEX_FAILED" => crate::r#const::ERR_SCAN_REGEX_FAILED,
+        "ERR_STREAM_NOT_IMPLEMENTED" => crate::r#const::ERR_STREAM_NOT_IMPLEMENTED,
+        "ERR_TASK_NOT_FOUND" => crate::r#const::ERR_TASK_NOT_FOUND,
+        "ERR_SAVE_SESSION_FAILED" => crate::r#const::ERR_SAVE_SESSION_FAILED,
+        "ERR_TASK_LEVEL_UNDEF" => crate::r#const::ERR_TASK_LEVEL_UNDEF,
+        "ERR_DELETE_RUNNING_TASK" => crate::r#const::ERR_DELETE_RUNNING_TASK,
+        "ERR_TASK_CANNOT_PAUSE" => crate::r#const::ERR_TASK_CANNOT_PAUSE,
+        "ERR_TASK_CANNOT_RESUME" => crate::r#const::ERR_TASK_CANNOT_RESUME,
+        "ERR_RPC_UNAUTHORIZED" => crate::r#const::ERR_RPC_UNAUTHORIZED,
+        "ERR_CANNOT_CREATE_DIR" => crate::r#const::ERR_CANNOT_CREATE_DIR,
+        "ERR_CANNOT_MAKE_ARCHIVE" => crate::r#const::ERR_CANNOT_MAKE_ARCHIVE,
+        "ERR_NOT_RANGE_FORMAT" => crate::r#const::ERR_NOT_RANGE_FORMAT,
+        "ERR_RPC_PARSE_ERROR" => crate::r#const::ERR_RPC_PARSE_ERROR,
+        "ERR_RPC_INVALID_REQUEST" => crate::r#const::ERR_RPC_INVALID_REQUEST,
+        "ERR_RPC_METHOD_NOT_FOUND" => crate::r#const::ERR_RPC_METHOD_NOT_FOUND,
+        "ERR_RPC_INVALID_PARAMS" => crate::r#const::ERR_RPC_INVALID_PARAMS,
+        "ERR_RPC_EXEC_ERROR" => crate::r#const::ERR_RPC_EXEC_ERROR,
+        _ => return None,
+    })
 }
 
 fn parse_bool(raw: &str, line: usize, key: &str) -> Result<bool, ConfigError> {
@@ -1044,7 +1375,16 @@ fn parse_bool(raw: &str, line: usize, key: &str) -> Result<bool, ConfigError> {
     }
 }
 
-fn parse_int(raw: &str, line: usize, key: &str) -> Result<i64, ConfigError> {
+fn parse_int(raw: &str, line: usize, key: &str, aliases: &[String]) -> Result<i64, ConfigError> {
+    if let Some((alias, name)) = raw.split_once('.')
+        && aliases.iter().any(|bound| bound == alias)
+    {
+        return const_int(name).ok_or_else(|| ConfigError::InvalidValue {
+            line,
+            key: key.into(),
+            detail: format!("unknown const name '{name}'"),
+        });
+    }
     static INTEGER: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"^[+-]?[0-9]+$").expect("integer regex"));
     if !INTEGER.is_match(raw) {
@@ -1182,15 +1522,25 @@ fn parse_string_array(raw: &str, line: usize, key: &str) -> Result<Vec<String>, 
         .collect()
 }
 
-fn parse_int_array(raw: &str, line: usize, key: &str) -> Result<Vec<i64>, ConfigError> {
+fn parse_int_array(
+    raw: &str,
+    line: usize,
+    key: &str,
+    aliases: &[String],
+) -> Result<Vec<i64>, ConfigError> {
     let items = parse_array(raw, line, key)?;
     items
         .into_iter()
-        .map(|item| parse_int(item, line, key))
+        .map(|item| parse_int(item, line, key, aliases))
         .collect()
 }
 
-fn parse_range(raw: &str, line: usize, key: &str) -> Result<Vec<[i64; 2]>, ConfigError> {
+fn parse_range(
+    raw: &str,
+    line: usize,
+    key: &str,
+    aliases: &[String],
+) -> Result<Vec<[i64; 2]>, ConfigError> {
     let rows = parse_array(raw, line, key)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1203,8 +1553,8 @@ fn parse_range(raw: &str, line: usize, key: &str) -> Result<Vec<[i64; 2]>, Confi
             });
         }
         out.push([
-            parse_int(pair[0], line, key)?,
-            parse_int(pair[1], line, key)?,
+            parse_int(pair[0], line, key, aliases)?,
+            parse_int(pair[1], line, key, aliases)?,
         ]);
     }
     Ok(out)
@@ -1391,8 +1741,6 @@ log_verbose = 3
     fn python_import_rejects_everything_outside_the_subset() {
         let cases = [
             ("foo = 1\n", "unknown"),
-            ("rpc_port = None\n", "invalid"),
-            ("download_range = None\n", "invalid"),
             ("log_verbose = 1.5\n", "invalid"),
             ("proxy = (\"a\", \"b\")\n", "invalid"),
             ("proxy = {\"a\": 1}\n", "invalid"),
@@ -1466,7 +1814,10 @@ log_verbose = 3
             update_beta_channel: true,
         };
         let source = config.encode_rss().expect("encode");
-        assert!(source.contains("config();"));
+        assert!(!source.contains("struct Config"), "{source}");
+        assert!(!source.contains("Some("), "{source}");
+        assert!(!source.contains("config();"), "{source}");
+        assert!(source.contains("rpc_port: 0,"), "{source}");
         let decoded = Config::decode_rss(&source).expect("decode");
         assert_eq!(decoded, config);
 
@@ -1692,6 +2043,186 @@ log_verbose = 3
         assert!(matches!(error, ConfigError::InvalidValue { .. }), "{error}");
     }
 
+    #[test]
+    fn rss_accepts_a_plain_override_map_over_defaults() {
+        let source = "{\n    dir: \"/downloads\",\n    download_thread_cnt: 3,\n};\n";
+        let config = Config::decode_rss(source).expect("override map");
+        let default = Config::default();
+        assert_eq!(config.dir, "/downloads");
+        assert_eq!(config.download_thread_cnt, 3);
+        assert_eq!(config.proxy_image, default.proxy_image);
+        assert_eq!(config.rpc_port, None);
+    }
+
+    #[test]
+    fn rss_accepts_plain_values_for_optional_fields() {
+        let source = concat!(
+            "{\n",
+            "    rpc_port: 8010,\n",
+            "    rpc_secret: \"s3cret\",\n",
+            "    download_range: [[1, 5], [8, 8]],\n",
+            "};\n",
+        );
+        let config = Config::decode_rss(source).expect("plain optionals");
+        assert_eq!(config.rpc_port, Some(8010));
+        assert_eq!(config.rpc_secret.as_deref(), Some("s3cret"));
+        assert_eq!(config.download_range, Some(vec![[1, 5], [8, 8]]));
+    }
+
+    #[test]
+    fn rss_keeps_empty_optional_payloads_and_treats_an_empty_map_as_defaults() {
+        let config = Config::decode_rss("{ rpc_port: 0, rpc_secret: \"\", download_range: [] };")
+            .expect("empty payloads stay set");
+        assert_eq!(config.rpc_port, Some(0));
+        assert_eq!(config.rpc_secret.as_deref(), Some(""));
+        assert_eq!(config.download_range, Some(Vec::new()));
+        assert_eq!(
+            Config::decode_rss("{};").expect("empty map"),
+            Config::default()
+        );
+    }
+
+    #[test]
+    fn rss_legacy_struct_module_with_option_carriers_still_loads() {
+        let source = concat!(
+            "struct Config {\n",
+            "    daemon: bool,\n",
+            "    dir: string,\n",
+            "    download_ori: bool,\n",
+            "    jpn_title: bool,\n",
+            "    rename_ori: bool,\n",
+            "    proxy: [string],\n",
+            "    proxy_image: bool,\n",
+            "    proxy_image_only: bool,\n",
+            "    rpc_interface: string,\n",
+            "    rpc_port: Option<int>,\n",
+            "    rpc_secret: Option<string>,\n",
+            "    rpc_open_browser: bool,\n",
+            "    make_archive: bool,\n",
+            "    download_range: Option<[[int]]>,\n",
+            "    scan_thread_cnt: int,\n",
+            "    download_thread_cnt: int,\n",
+            "    download_timeout: int,\n",
+            "    ignored_errors: [int],\n",
+            "    log_path: string,\n",
+            "    log_verbose: int,\n",
+            "    save_tasks: bool,\n",
+            "    delete_task_files: bool,\n",
+            "    low_speed_threshold: int,\n",
+            "    auto_update: string,\n",
+            "    update_beta_channel: bool,\n",
+            "}\n\n",
+            "fn config() -> Config {\n",
+            "    {\n",
+            "        daemon: false,\n",
+            "        dir: \"legacy\",\n",
+            "        download_ori: false,\n",
+            "        jpn_title: true,\n",
+            "        rename_ori: false,\n",
+            "        proxy: [],\n",
+            "        proxy_image: true,\n",
+            "        proxy_image_only: false,\n",
+            "        rpc_interface: \"localhost\",\n",
+            "        rpc_port: Some(8010),\n",
+            "        rpc_secret: None,\n",
+            "        rpc_open_browser: true,\n",
+            "        make_archive: false,\n",
+            "        download_range: None,\n",
+            "        scan_thread_cnt: 1,\n",
+            "        download_thread_cnt: 5,\n",
+            "        download_timeout: 10,\n",
+            "        ignored_errors: [],\n",
+            "        log_path: \"eh.log\",\n",
+            "        log_verbose: 2,\n",
+            "        save_tasks: false,\n",
+            "        delete_task_files: false,\n",
+            "        low_speed_threshold: 10,\n",
+            "        auto_update: \"download\",\n",
+            "        update_beta_channel: false,\n",
+            "    }\n",
+            "}\n\n",
+            "config();\n",
+        );
+        let config = Config::decode_rss(source).expect("legacy module");
+        assert_eq!(config.dir, "legacy");
+        assert_eq!(config.rpc_port, Some(8010));
+        assert_eq!(config.rpc_secret, None);
+    }
+
+    #[test]
+    fn rss_typed_annotation_uses_the_host_struct_without_a_declaration() {
+        // A typed annotation is optional and, like any RSS struct literal,
+        // names every field; the payloads stay plain.
+        let config = Config {
+            rpc_port: Some(8010),
+            rpc_secret: Some("s3cret".into()),
+            download_range: Some(vec![[1, 2]]),
+            ..Config::default()
+        };
+        let encoded = config.encode_rss().expect("encode");
+        let map = encoded.split_once("\n\n").expect("header").1;
+        let map = map.strip_suffix(";\n").expect("map terminator");
+        let source = format!(
+            "fn config() -> Config {{\n    let current: Config = {map};\n    current\n}}\nconfig();\n"
+        );
+        let decoded = Config::decode_rss(&source).expect("typed annotation");
+        assert_eq!(decoded, config);
+    }
+
+    #[test]
+    fn rss_rejects_unknown_fields_and_wrong_types() {
+        let unknown = Config::decode_rss("{ colour: true };").expect_err("unknown field");
+        assert!(unknown.to_string().contains("colour"), "{unknown}");
+
+        let wrong_type = Config::decode_rss("{ rpc_port: \"8010\" };").expect_err("wrong type");
+        assert!(wrong_type.to_string().contains("rpc_port"), "{wrong_type}");
+
+        let wrong_list = Config::decode_rss("{ proxy: [1] };").expect_err("wrong element");
+        assert!(wrong_list.to_string().contains("proxy[0]"), "{wrong_list}");
+    }
+
+    #[test]
+    fn python_import_accepts_none_for_optional_keys() {
+        let source = "rpc_port = None\nrpc_secret = None\ndownload_range = None\n";
+        let config = import_python(source).expect("the reference defaults import");
+        assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn python_import_resolves_const_module_error_names() {
+        let source = "import const as __c\nignored_errors = [__c.ERR_QUOTA_EXCEEDED, 1004]\n";
+        let config = import_python(source).expect("const names");
+        assert_eq!(config.ignored_errors, vec![1006, 1004]);
+
+        let unknown = import_python("import const as __c\nignored_errors = [__c.NOPE]\n")
+            .expect_err("unknown const name");
+        assert!(unknown.to_string().contains("NOPE"), "{unknown}");
+    }
+
+    #[test]
+    fn generated_rss_is_a_plain_value_map_without_type_declarations() {
+        let source = Config::default().encode_rss().expect("encode");
+        assert!(source.starts_with("// Generated by xeHentai"), "{source}");
+        assert!(source.contains("{\n    daemon: false,"), "{source}");
+        assert!(source.ends_with("};\n"), "{source}");
+        for spec in &FIELD_SPECS {
+            let key = format!("    {}:", spec.name);
+            assert_eq!(
+                source.contains(&key),
+                !spec.optional,
+                "field {} presence in {source}",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn example_file_is_the_generated_default_module() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let example = fs::read_to_string(root.join("config.example.rss")).expect("example");
+        assert_eq!(example, Config::default().encode_rss().expect("encode"));
+    }
+
     /// A structurally valid configuration export with one injected statement.
     ///
     /// The export is byte-for-byte what [`Config::save`] publishes, so a
@@ -1703,8 +2234,11 @@ log_verbose = 3
         }
         .encode_rss()
         .expect("encode hostile baseline");
-        let injected = encoded.replace("\nconfig();\n", &format!("\n{statement}\nconfig();\n"));
-        assert!(injected.contains(statement), "injection point missing");
+        let injected = format!("{statement}\n{encoded}");
+        assert!(
+            injected.ends_with(&encoded),
+            "injection must leave the map last"
+        );
         if import.is_empty() {
             injected
         } else {
