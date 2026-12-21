@@ -43,7 +43,7 @@ ip = { package = "generic-ip", version = "=0.1.1", default-features = false, fea
 fastrand = "2"
 httparse = "1"
 percent-encoding = "2"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 md5 = "0.7"
 tempfile = "3"
 # Signed RSS update packages: standard integrity/authenticity primitives only.
@@ -70,3 +70,16 @@ nix = { version = "0.31", features = ["process", "signal", "term", "fs", "user"]
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+
+# Release packages are downloaded archives, so the link step is allowed to be
+# slow in exchange for a smaller download: one codegen unit plus fat LTO lets
+# the linker drop unused generic copies, `opt-level = "s"` avoids inlining the
+# whole VM into every caller, and the symbol table is not shipped. `panic =
+# "abort"` matches the product contract -- a panic is fatal and nothing unwinds
+# it -- and removes the unwinding tables from the executable.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
