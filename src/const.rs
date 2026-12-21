@@ -268,7 +268,7 @@ mod tests {
     fn public_version_uses_the_current_build_identity() {
         assert_eq!(archive_version(), VERSION_DISPLAY);
         if BUILD_ID == "dev" {
-            assert_eq!(VERSION_DISPLAY, "3.0.2-dev");
+            assert_eq!(VERSION_DISPLAY, "3.0.3-dev");
         } else {
             assert_eq!(VERSION_DISPLAY, BUILD_ID);
         }
