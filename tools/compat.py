@@ -37,6 +37,18 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 CASES_FILE = REPO / "tools" / "cases.json"
 
+def _cargo_version():
+    """The version the workspace builds, so no suite pins a stale label."""
+    text = (REPO / "Cargo.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version = "([^"]+)"', text, re.MULTILINE)
+    if match is None:
+        raise RuntimeError("Cargo.toml declares no package version")
+    return match.group(1)
+
+
+CURRENT_VERSION = _cargo_version()
+DEV_VERSION = f"{CURRENT_VERSION}-dev"
+
 # Every comparison suite, in the order `--suite all` runs them. The update
 # suite was added with the B6 producer wiring and stays in the expansion.
 ALL_SUITES = (
@@ -4792,7 +4804,7 @@ def compare_cli(cases, oracle, candidate):
                     section.append(f"cli.{key}: candidate help is missing {flag}")
         elif expected["exit"] == 0 and "version" in key:
             text = (actual.get("text") or "").strip()
-            if text != "xeHentai v3.0.0-dev":
+            if text != f"xeHentai v{DEV_VERSION}":
                 section.append(f"cli.{key}: candidate version {text!r}")
         diffs.extend(section)
         flags[key] = not section
@@ -4850,7 +4862,7 @@ UPDATE_SEEDED_CASES = (
 # The v2 descriptor binds exactly the compiling host ABI; the host version is
 # what the running image reports (it never changes with an RSS-only update).
 UPDATE_PLATFORM = {
-    "host_version": "3.0.0-dev",
+    "host_version": DEV_VERSION,
     "host_abi": 1,
     "script_abi": 1,
 }
@@ -8672,7 +8684,7 @@ def compare_rpc(cases, oracle, candidate):
 def _archive_comment_matches(reference, candidate):
     header, separator, details = reference.partition("\n")
     return (header == "xeHentai Archiver v2.023" and separator == "\n"
-            and candidate == "xeHentai Archiver v3.0.0-dev\n" + details)
+            and candidate == f"xeHentai Archiver v{DEV_VERSION}\n" + details)
 
 
 def _compare_rpc_group(cases, oracle, candidate):
@@ -8778,8 +8790,8 @@ def _compare_rpc_group(cases, oracle, candidate):
             if not _re.fullmatch(r"2\.023-py\d+", str(old_version)):
                 diffs.append(f"{case_id}: oracle version shape {old_version!r}")
                 cases[case_id] = False
-            if str(new_version) != "3.0.0-dev":
-                diffs.append(f"{case_id}: candidate version {new_version!r} != 3.0.0-dev")
+            if str(new_version) != DEV_VERSION:
+                diffs.append(f"{case_id}: candidate version {new_version!r} != {DEV_VERSION}")
                 cases[case_id] = False
         old_guid = (old_body.get("result") if isinstance(old_body.get("result"), str) else None)
         new_guid = (new_body.get("result") if isinstance(new_body.get("result"), str) else None)

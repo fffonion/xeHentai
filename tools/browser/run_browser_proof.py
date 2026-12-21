@@ -14,6 +14,7 @@ port and Chromium executable are parameters.
 """
 import argparse
 import json
+import re
 import sys
 import time
 import urllib.request
@@ -35,6 +36,16 @@ def parse_args():
     return parser.parse_args()
 
 
+def _dev_version():
+    """The label the running image reports, derived so a bump cannot stale this."""
+    text = (Path(__file__).resolve().parents[2] / "Cargo.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version = "([^"]+)"', text, re.MULTILINE)
+    if match is None:
+        raise SystemExit("Cargo.toml declares no package version")
+    return f"{match.group(1)}-dev"
+
+
+DEV_VERSION = _dev_version()
 ARGS = parse_args()
 B = str(Path(ARGS.run_root).resolve())
 EXE = ARGS.exe
@@ -291,13 +302,13 @@ with sync_playwright() as p:
     dlg.locator("input.el-input__inner").nth(2).fill(SECRET)
     dlg.get_by_role("button", name="Confirm").click()
     page.wait_for_function(
-        """() => document.body.innerText.includes('3.0.0-dev')
+        f"""() => document.body.innerText.includes('{DEV_VERSION}')
             && !document.body.innerText.includes('disconneted')
             && document.querySelectorAll('tr.el-table__row').length === 3""",
         timeout=10000,
     )
     body = page.inner_text("body")
-    check("connect.connected", "3.0.0-dev" in body and "disconneted" not in body)
+    check("connect.connected", DEV_VERSION in body and "disconneted" not in body)
     check("tasks.rows", page.locator("tr.el-table__row").count() == 3,
           page.locator("tr.el-table__row").count())
     for name in ("alpha", "beta", "gamma"):
