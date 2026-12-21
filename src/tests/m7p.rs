@@ -987,6 +987,35 @@ fn m7p_download_follows_the_explicit_cdn_payload_redirect() {
     );
 }
 
+/// A commits request that fails at the API (rate limit object, proxy error
+/// page, server error) must be reported as the reference's
+/// "Failed to get latest release info: <body>" failure. Decoding that body as
+/// a commit array first turned every such answer into a typed-decode runtime
+/// error instead of a warning with the API's own message.
+#[test]
+fn m7p_commits_error_response_is_reported_without_decoding_the_body() {
+    let install = tempfile::tempdir().expect("install");
+    let server = Server::start(vec![]);
+    publish_rss(install.path(), &server.origin(), None, "rss");
+    let body = br#"{"message":"API rate limit exceeded for 127.0.0.1."}"#.to_vec();
+    server.set(COMMITS_TARGET, Route::status(403, body));
+    let report = check_download(install.path(), "check");
+    assert_eq!(report.outcome, "failed", "{:?}", event_keys(&report));
+    let detail = report
+        .events
+        .iter()
+        .map(|event| format!("{} {:?}", event.key, event.args))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(detail.contains("UPDATE_FAILED"), "{detail}");
+    assert!(
+        detail.contains("Failed to get latest release info:"),
+        "{detail}"
+    );
+    assert!(detail.contains("rate limit"), "{detail}");
+    assert!(!detail.contains("type mismatch"), "{detail}");
+}
+
 // MARK: - download / pending
 
 #[test]

@@ -164,12 +164,14 @@ pub fn gh_plan(binding: SourceBinding, beta: bool, user_agent: string) -> Reques
 
 /// Interpret one commits response.
 ///
-/// Order matches the reference exactly: JSON is decoded before the status
-/// check, then a non-200 or empty list fails, then the first entry's fields
-/// are read. The reference rewrites CR and LF to spaces one character at a
-/// time; the two literal replacements keep that byte-for-byte result.
+/// A non-200 answer is reported with its body before any decoding: that is
+/// what the reference's `GithubUpdaterException` carries, and error bodies
+/// (a rate-limit object, a proxy error page) are not commit arrays. Only a
+/// 200 response is decoded strictly as `[Commit]`; an empty or malformed list
+/// is the same failure the reference raises. The reference rewrites CR and LF
+/// to spaces one character at a time; the two literal replacements keep that
+/// byte-for-byte result.
 pub fn gh_parse(binding: SourceBinding, status: int, body: string) -> CommitInfo {
-    let commits = json::decode::<[Commit]>(body);
     let mut outcome = "ok";
     let mut update_id = "";
     let mut ts = "";
@@ -182,22 +184,25 @@ pub fn gh_parse(binding: SourceBinding, status: int, body: string) -> CommitInfo
     if status != 200 {
         outcome = "http_error";
         exception = Some(http_error("" + body));
-    } else if commits.length == 0 {
-        outcome = "empty";
-        exception = Some(http_error("" + body));
     } else {
-        let commit = commits[0].copy();
-        let commit_body = commit.commit;
-        let author = commit_body.author;
-        update_id = "" + commit.sha;
-        ts = "" + author.date;
-        let cleaned = string_replace_literal("" + commit_body.message, "\r", " ");
-        message = string_replace_literal(cleaned, "\n", " ");
-        let release_base = binding.package_download_origin + "/" + binding.repo + "/releases/download/rss-";
-        download_link = release_base + update_id + "/xeHentai-rss.zip";
-        descriptor_link = "" + download_link + ".manifest.json";
-        signature_link = "" + download_link + ".sig";
-        archive_prefix = gh_prefix("" + update_id);
+        let commits = json::decode::<[Commit]>(body);
+        if commits.length == 0 {
+            outcome = "empty";
+            exception = Some(http_error("" + body));
+        } else {
+            let commit = commits[0].copy();
+            let commit_body = commit.commit;
+            let author = commit_body.author;
+            update_id = "" + commit.sha;
+            ts = "" + author.date;
+            let cleaned = string_replace_literal("" + commit_body.message, "\r", " ");
+            message = string_replace_literal(cleaned, "\n", " ");
+            let release_base = binding.package_download_origin + "/" + binding.repo + "/releases/download/rss-";
+            download_link = release_base + update_id + "/xeHentai-rss.zip";
+            descriptor_link = "" + download_link + ".manifest.json";
+            signature_link = "" + download_link + ".sig";
+            archive_prefix = gh_prefix("" + update_id);
+        }
     }
     let info = {
         outcome: outcome,

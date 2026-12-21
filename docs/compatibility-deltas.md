@@ -40,3 +40,11 @@ Verified by `scan_and_download_idle_waits_are_one_second_and_cancelable` and `ta
 The frozen Python monitor may retain its last nonzero `download_speed` after its loop ends. Rust clears the published value when `Monitor::run` exits, preventing `getInfo` from reporting a stale total. While the monitor is active, the total remains the sum of live worker rates.
 
 Verified by `monitor_sums_worker_speeds_and_clears_the_total_on_exit`, mapped to `m4.monitor.slow-windows` in the compatibility harness. The harness checks lifecycle/event parity separately; the native test owns the published-rate sum and exit-clear assertions.
+
+## `delta.commits-error-body-not-decoded`
+
+The frozen Python `updater/github.py` calls `r.json()` before checking the status. For the ordinary failure shapes -- a rate-limit object, a proxy or server error page that happens to be JSON -- the `r.status_code != 200` branch still raises `GithubUpdaterException("Failed to get latest release info: %s" % r.text)`, and Rust reports the same text.
+
+When a non-200 body is not JSON at all (an HTML gateway page, or an empty body), Python's `json.loads` raises first and the reported detail is the decoder's message. Rust checks the status before decoding, so the report carries the same `Failed to get latest release info: <body>` text the JSON-object case has. Only a 200 response is decoded, strictly as `[Commit]`, as before.
+
+Verified by `m7p_commits_error_response_is_reported_without_decoding_the_body`.
