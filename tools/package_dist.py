@@ -3,7 +3,9 @@
 
 The packager takes an explicitly built executable and the project's runtime
 resources, copies them into an exclusive output directory and writes a
-matching archive next to it. The WebUI is deliberately not part of a package:
+matching archive next to it. The documentation ships as the Chinese README
+and the update log, rendered to self-contained HTML so the archive needs no
+Markdown viewer. The WebUI is deliberately not part of a package:
 the host serves `/ui/` and `/static/` by proxying the fixed public origin
 (`http://xehentai.yooooo.us`) and caches the answers locally. Unix hosts get
 `tar.gz`; Windows gets `zip`, so the same tool packages all three release
@@ -23,6 +25,9 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import markdown_html  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 
 # Archive suffixes this tool can produce. `tar.gz` keeps the historical
@@ -31,12 +36,19 @@ ARCHIVE_SUFFIXES = {"tar.gz": ".tar.gz", "zip": ".zip"}
 
 # RSS sources and locale YAML are compiled into the executable. Package the
 # example under its runtime filename, as the Python distribution did with
-# config.py, and include the current product instructions. Update packages
-# stay separate: they carry the four RSS scripts.
+# config.py. Update packages stay separate: they carry the four RSS scripts.
 REQUIRED_FILES = (
     "config.example.rss",
-    "README.md",
     "LICENSE.txt",
+)
+
+# The Python distribution shipped its documentation as HTML files a browser
+# opens directly, and the Chinese README is the one its users read. Render the
+# two documents at package time so the archive never depends on a Markdown
+# viewer and the text always matches the tagged source.
+DOCUMENTS = (
+    ("README.chs.md", "README.html", "README"),
+    ("CHANGELOG.md", "CHANGELOG.html", "Changelog"),
 )
 WINDOWS_LAUNCHERS = ("RPC模式.bat", "点我开始.bat")
 
@@ -57,6 +69,11 @@ def plan(source_root, binary):
         if not source.is_file():
             raise PackagingError(f"required resource is missing: {relative}")
         pairs.append((source, "config.rss" if relative == "config.example.rss" else relative))
+    for source_name, target_name, _title in DOCUMENTS:
+        source = source_root / source_name
+        if not source.is_file():
+            raise PackagingError(f"required resource is missing: {source_name}")
+        pairs.append((source, target_name))
     if binary.suffix.lower() == ".exe":
         for relative in WINDOWS_LAUNCHERS:
             source = source_root / "tools" / "windows" / relative
@@ -139,6 +156,7 @@ def build(source_root, binary, output, archive_format="tar.gz"):
     if archive.exists() or archive.is_symlink():
         raise PackagingError(f"archive already exists: {archive}")
     pairs = plan(source_root, binary)
+    rendered_titles = {target: title for _source, target, title in DOCUMENTS}
 
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".package-", dir=output.parent))
@@ -147,10 +165,20 @@ def build(source_root, binary, output, archive_format="tar.gz"):
     acquired = False
     try:
         staged.mkdir()
+        scratch = staging / ".rendered"
         for source, relative in pairs:
             target = staged / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
+            if relative in rendered_titles:
+                scratch.mkdir(exist_ok=True)
+                rendered = scratch / relative
+                rendered.write_text(
+                    markdown_html.render_file(source, rendered_titles[relative]),
+                    encoding="utf-8",
+                )
+                shutil.copy2(rendered, target)
+            else:
+                shutil.copy2(source, target)
         handle, temporary_archive = tempfile.mkstemp(
             prefix=".package-", suffix=ARCHIVE_SUFFIXES[archive_format], dir=output.parent
         )

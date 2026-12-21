@@ -28,6 +28,7 @@ ROOT = TOOLS.parent
 SCRIPT = TOOLS / "package_dist.py"
 
 sys.path.insert(0, str(TOOLS))
+import markdown_html  # noqa: E402
 import package_dist  # noqa: E402
 
 
@@ -83,10 +84,31 @@ def test_package_contains_runtime_files_with_exact_bytes():
         assert output.is_dir()
         assert (output / "xeHentai").read_bytes() == binary.read_bytes()
         assert os.access(output / "xeHentai", os.X_OK)
-        assert _tree_files(output) == ["LICENSE.txt", "README.md", "config.rss", "xeHentai"]
+        assert _tree_files(output) == [
+            "CHANGELOG.html",
+            "LICENSE.txt",
+            "README.html",
+            "config.rss",
+            "xeHentai",
+        ]
         assert (output / "config.rss").read_bytes() == (ROOT / "config.example.rss").read_bytes()
-        assert (output / "README.md").read_bytes() == (ROOT / "README.md").read_bytes()
         assert (output / "LICENSE.txt").read_bytes() == (ROOT / "LICENSE.txt").read_bytes()
+        # The documentation is the Chinese README and the update log rendered
+        # to HTML, byte-for-byte what the renderer produces from the sources.
+        for source, target, title in package_dist.DOCUMENTS:
+            rendered = (output / target).read_text(encoding="utf-8")
+            assert rendered == markdown_html.render_file(ROOT / source, title), target
+            assert rendered.startswith("<!DOCTYPE html>"), target
+            assert rendered.endswith("</html>\n"), target
+        readme = (output / "README.html").read_text(encoding="utf-8")
+        assert "绅♂士♂站" in readme and "快速入门" in readme
+        assert "<ul>" in readme and "<pre><code" in readme and "<strong>" in readme
+        changelog = (output / "CHANGELOG.html").read_text(encoding="utf-8")
+        assert "3.0.1" in changelog and "2.023" in changelog
+        # No unrendered Markdown source is shipped beside the HTML documents.
+        assert not (output / "README.chs.md").exists()
+        assert not (output / "README.md").exists()
+        assert not (output / "CHANGELOG.md").exists()
         # RSS sources and locale YAML live inside the executable.
         assert not (output / "rss").exists()
         assert not (output / "locales").exists()
@@ -106,10 +128,13 @@ def test_package_contains_runtime_files_with_exact_bytes():
             for relative in [
                 "xeHentai",
                 "config.rss",
-                "README.md",
+                "README.html",
+                "CHANGELOG.html",
             ]:
                 archived = tar.extractfile(members[prefix + relative]).read()
                 assert archived == (output / relative).read_bytes(), relative
+            for relative in ["README.chs.md", "CHANGELOG.md"]:
+                assert prefix + relative not in members, relative
 
 
 def test_missing_binary_fails_and_writes_nothing():
@@ -143,6 +168,10 @@ def _synthetic_source(root):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(("content of " + relative + "\n").encode())
+    for source, _target, _title in package_dist.DOCUMENTS:
+        target = root / source
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# document\n\nbody of " + source + "\n", encoding="utf-8")
 
 
 
@@ -370,9 +399,25 @@ def test_zip_format_contains_the_same_tree_with_exact_bytes():
             }
             expected = set(_tree_files(output))
             assert names == expected, sorted(names ^ expected)
-            assert names == {"xeHentai.exe", "config.rss", "README.md", "LICENSE.txt", "RPC模式.bat", "点我开始.bat"}
+            assert names == {
+                "xeHentai.exe",
+                "config.rss",
+                "README.html",
+                "CHANGELOG.html",
+                "LICENSE.txt",
+                "RPC模式.bat",
+                "点我开始.bat",
+            }
             assert not any(name.startswith("ui/") for name in names), sorted(names)
-            for relative in ["xeHentai.exe", "config.rss", "README.md", "LICENSE.txt", "RPC模式.bat", "点我开始.bat"]:
+            for relative in [
+                "xeHentai.exe",
+                "config.rss",
+                "README.html",
+                "CHANGELOG.html",
+                "LICENSE.txt",
+                "RPC模式.bat",
+                "点我开始.bat",
+            ]:
                 assert package.read(prefix + relative) == (output / relative).read_bytes(), relative
             for launcher in ("RPC模式.bat", "点我开始.bat"):
                 text = package.read(prefix + launcher).decode("utf-8")
@@ -423,7 +468,61 @@ def test_unknown_archive_format_is_rejected():
         assert "--format" in result.stderr, result.stderr
 
 
+def test_markdown_renderer_formats_the_shipped_document_subset():
+    source = """\
+\ufeff# 标题
+
+正文里有 **粗体**、`行内代码` 和 [链接](https://example.com/a?b=1&c=2)，还有 &nbsp; 实体。
+
+```shell
+cargo build --release
+```
+
+- 第一项
+- 第二项 `code`
+
+1. 有序项
+2. 另一项
+
+> 引用一行
+
+| 列一 | 列二 |
+| ---- | ---- |
+| 值一 | 值二 |
+
+***
+
+<img src=x onerror=alert(1)>
+"""
+    document = markdown_html.render(source, "标题")
+    assert document.startswith("<!DOCTYPE html>\n")
+    assert document.endswith("</html>\n")
+    assert document == markdown_html.render(source, "标题")
+    for expected in (
+        "<title>标题</title>",
+        "<h1>标题</h1>",
+        "<strong>粗体</strong>",
+        "<code>行内代码</code>",
+        '<a href="https://example.com/a?b=1&amp;c=2">链接</a>',
+        "&nbsp;",
+        '<pre><code class="language-shell">cargo build --release</code></pre>',
+        "<ul>",
+        "<ol>",
+        "<blockquote>",
+        "<table>",
+        "<th>列一</th>",
+        "<td>值一</td>",
+        "<hr>",
+    ):
+        assert expected in document, expected
+    assert "<img src=x" not in document
+    assert "&lt;img src=x onerror=alert(1)&gt;" in document
+    for marker in ("**粗体**", "```", "](https", "# 标题"):
+        assert marker not in document, marker
+
+
 TESTS = [
+    test_markdown_renderer_formats_the_shipped_document_subset,
     test_package_contains_runtime_files_with_exact_bytes,
     test_missing_binary_fails_and_writes_nothing,
     test_existing_output_is_rejected_and_preserved,

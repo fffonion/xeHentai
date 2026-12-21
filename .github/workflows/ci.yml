@@ -127,7 +127,7 @@ jobs:
           package="$RUNNER_TEMP/dist/xehentai-linux-x86_64"
           python3 tools/package_dist.py --binary target/release/xeHentai --output "$package"
           # The RSS scripts and locale catalogue are compiled into the
-          # executable; the package ships its binary, config, README and license.
+          # executable; the package ships its binary, config, HTML docs and license.
           test ! -e "$package/rss"
           test ! -e "$package/locales"
           test ! -e "$package/ui"
