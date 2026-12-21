@@ -144,7 +144,7 @@ def _archive_response(comment):
 def test_rpc_archive_comment_uses_displayed_version():
     suffix = "\nTitle:Gallery\nOriginal URL:https://example.test/gallery"
     oracle = {"cases": [_archive_response("xeHentai Archiver v2.023" + suffix)]}
-    candidate = {"cases": [_archive_response("xeHentai Archiver v3.0.0-dev" + suffix)]}
+    candidate = {"cases": [_archive_response(f"xeHentai Archiver v{compat.DEV_VERSION}" + suffix)]}
     cases = {}
     assert compat._compare_rpc_group(cases, oracle, candidate) == []
     assert cases["rpc.http.zip-valid"] is True
@@ -154,7 +154,7 @@ def test_rpc_archive_comment_rejects_different_gallery():
     suffix = "\nTitle:Gallery\nOriginal URL:https://example.test/gallery"
     oracle = {"cases": [_archive_response("xeHentai Archiver v2.023" + suffix)]}
     candidate = {"cases": [_archive_response(
-        "xeHentai Archiver v3.0.0-dev" + suffix.replace("Gallery", "Different"))]}
+        f"xeHentai Archiver v{compat.DEV_VERSION}" + suffix.replace("Gallery", "Different"))]}
     cases = {}
     assert compat._compare_rpc_group(cases, oracle, candidate) == [
         "rpc.http.zip-valid: zip comment mismatch"]
@@ -165,16 +165,16 @@ def test_gallery_archive_comment_uses_displayed_version():
     suffix = "\nTitle:Gallery\nOriginal URL:https://example.test/gallery"
     assert compat._archive_comment_matches(
         "xeHentai Archiver v2.023" + suffix,
-        "xeHentai Archiver v3.0.0-dev" + suffix)
+        f"xeHentai Archiver v{compat.DEV_VERSION}" + suffix)
     assert not compat._archive_comment_matches(
         "xeHentai Archiver v2.023" + suffix,
-        "xeHentai Archiver v3.0.0-dev" + suffix.replace("Gallery", "Different"))
+        f"xeHentai Archiver v{compat.DEV_VERSION}" + suffix.replace("Gallery", "Different"))
 
 
 def test_files_archive_comments_keep_metadata_comparison():
     suffix = "\nTitle:Gallery\nOriginal URL:https://example.test/gallery"
     old_comment = "xeHentai Archiver v2.023" + suffix
-    new_comment = "xeHentai Archiver v3.0.0-dev" + suffix
+    new_comment = f"xeHentai Archiver v{compat.DEV_VERSION}" + suffix
     tree = [{"path": "downloads/archive.zip", "type": "file",
              "size": 200 + len(old_comment.encode("utf-8")), "text": None}]
     oracle = {
@@ -211,14 +211,14 @@ def test_cli_version_uses_current_display():
         ]}
 
     oracle = transcript("xeHentai v2.023")
-    candidate = transcript("xeHentai v3.0.0-dev")
+    candidate = transcript(f"xeHentai v{compat.DEV_VERSION}")
     cases = {}
     assert compat.compare_cli(cases, oracle, candidate) == []
     assert cases["cli.version"] is True
-    changed = transcript("xeHentai v3.0.0-other")
+    changed = transcript(f"xeHentai v{compat.DEV_VERSION.replace('-dev', '-other')}")
     cases = {}
     assert compat.compare_cli(cases, oracle, changed) == [
-        "cli.version: candidate version 'xeHentai v3.0.0-other'"]
+        f"cli.version: candidate version 'xeHentai v{compat.DEV_VERSION.replace('-dev', '-other')}'"]
     assert cases["cli.version"] is False
 
 
